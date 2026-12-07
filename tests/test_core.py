@@ -19,7 +19,7 @@ def owner_client(tmp_path: Path) -> tuple[TestClient, str]:
     app = create_app(tmp_path / "server.db")
     initialize_owner(app.state.db, "correct-horse-battery-staple")
     client = TestClient(app)
-    response = client.post("/auth/login", json={"password": "correct-horse-battery-staple"})
+    response = client.get("/auth/me")
     assert response.status_code == 200
     return client, response.json()["csrf"]
 

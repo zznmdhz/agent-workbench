@@ -134,6 +134,6 @@ def test_update_api_is_owner_and_local_desktop_only(tmp_path: Path):
     assert local.post("/v1/local/update", headers={"x-awb-csrf": csrf}).status_code == 409
     service = create_app(tmp_path / "service.db")
     remote = TestClient(service, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
-    remote.post("/auth/setup", json={"password": "long-enough-123",
-                                     "confirmation": "long-enough-123"})
-    assert remote.get("/v1/local/update").status_code == 401
+    assert remote.post("/auth/setup").status_code == 410
+    assert remote.get("/auth/me").status_code == 200
+    assert remote.get("/v1/local/update").status_code == 403

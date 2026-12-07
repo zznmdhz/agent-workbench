@@ -336,9 +336,9 @@ def _estimated(messages: list[dict], agent: str) -> list[dict]:
                 if agent == 'codex' and _boilerplate(row['preview']):
                     continue
                 pending, last = row, None
-            elif pending:
+            elif row['role'] == 'assistant' and pending:
                 last = row
-                if row['final']:
+                if row.get('turn_final', row.get('final', False)):
                     start, end = _dt(pending['occurred_at']), _dt(row['occurred_at'])
                     seconds = (end - start).total_seconds()
                     if 0 < seconds <= MAX_ESTIMATE_SECONDS:
@@ -372,7 +372,7 @@ def dashboard(db: Database, day: str, through: str, tz: str, *,
               agent: str | None = None, sync: bool = True, session_range: bool = False,
               codex_root: Path | None = None, claude_root: Path | None = None,
               hermes_path: Path | None = None) -> dict:
-    if agent not in {None, 'codex', 'claude', 'hermes'}:
+    if agent not in {None, 'codex', 'claude', 'hermes', 'antigravity'}:
         raise ValueError('Invalid agent')
     first, last, range_start, range_end, zone = _range(day, through, tz)
     focus = date.fromisoformat(focus_day or day)
@@ -406,7 +406,7 @@ def dashboard(db: Database, day: str, through: str, tz: str, *,
     verified_sessions = {r['native_id'] for r in intervals}
     intervals.extend(_estimated([r for r in messages if r['agent'] == 'codex'
                                  and r['native_id'] not in verified_sessions], 'codex'))
-    for name in ('claude', 'hermes'):
+    for name in ('claude', 'hermes', 'antigravity'):
         intervals.extend(_estimated([r for r in messages if r['agent'] == name], name))
     intervals = [r for r in intervals if agent in (None, r['agent'])]
     selected = [r for r in intervals if r['start'] < range_end and r['end'] > range_start]
@@ -420,7 +420,7 @@ def dashboard(db: Database, day: str, through: str, tz: str, *,
                                    and r['start'] < end and r['end'] > start)}
     summary = measure(selected, range_start, range_end)
     by_agent = {name: measure([r for r in selected if r['agent'] == name], range_start, range_end)
-                for name in ('codex', 'claude', 'hermes')}
+                for name in ('codex', 'claude', 'hermes', 'antigravity')}
     heatmap = []
     for key in keys:
         bucket_start, bucket_end = _bucket_bounds(key, grain, zone)
@@ -476,7 +476,7 @@ def session_browser(db: Database, day: str, through: str, tz: str, *,
                     agent: str | None = None, query: str = '', sync: bool = True,
                     codex_root: Path | None = None, claude_root: Path | None = None,
                     hermes_path: Path | None = None) -> dict:
-    if agent not in {None, 'codex', 'claude', 'hermes'}:
+    if agent not in {None, 'codex', 'claude', 'hermes', 'antigravity'}:
         raise ValueError('Invalid agent')
     result = dashboard(db, day, through, tz, heatmap_view='custom',
                        session_range=True, sync=sync, codex_root=codex_root,
@@ -532,7 +532,7 @@ def session_browser(db: Database, day: str, through: str, tz: str, *,
                 selected.append({**row, 'match': match})
         sessions = selected
     counts = {name: sum(row['agent'] == name for row in sessions)
-              for name in ('codex', 'claude', 'hermes')}
+              for name in ('codex', 'claude', 'hermes', 'antigravity')}
     visible = [row for row in sessions if agent in (None, row['agent'])]
     source_paths: dict[tuple[str, str], set[str]] = defaultdict(set)
     visible_keys = {(row['agent'], row['native_id']) for row in visible}
@@ -653,7 +653,7 @@ def _hermes_file_events(conn: sqlite3.Connection, native_id: str, cwd: str | Non
 
 def session_inspector(db: Database, agent: str, native_id: str, *,
                       hermes_path: Path | None = None) -> dict:
-    if agent not in {'codex', 'claude', 'hermes'}:
+    if agent not in {'codex', 'claude', 'hermes', 'antigravity'}:
         raise ValueError('Invalid agent')
     sources = []
     events = []
@@ -738,7 +738,7 @@ def conversation(db: Database, agent: str, native_id: str, *, offset: int = 0,
                  tz: str = 'Asia/Hong_Kong', view: str = 'full',
                  codex_root: Path | None = None,
                  claude_root: Path | None = None, hermes_path: Path | None = None) -> dict:
-    if agent not in {'codex', 'claude', 'hermes'}:
+    if agent not in {'codex', 'claude', 'hermes', 'antigravity'}:
         raise ValueError('Invalid agent')
     if view not in {'full', 'key'}:
         raise ValueError('Invalid conversation view')

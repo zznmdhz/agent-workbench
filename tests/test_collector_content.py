@@ -71,7 +71,7 @@ def test_scoped_backfill_revises_only_selected_message_without_moving_cursor(tmp
     request = outbox.request_content_backfill([source], **kwargs)
     assert request["queued_source_ids"] == [source["id"]]
     assert process_content_backfill({"collector_id": device_id, "sources": [source]}, outbox,
-                                    max_units=1)["queued"] == 1
+                                    max_units=1)["queued"] == 2  # message revision + newly retained native task record
     assert outbox.content_backfill_status()[0]["status"] == "completed"
     assert outbox.cursor(source["id"], "one.jsonl")["offset"] == original_cursor
     revised = _messages(outbox)
@@ -170,7 +170,7 @@ def test_hermes_scoped_backfill_revises_historical_body(tmp_path: Path):
     blocked = {source["id"]: ["h-blocked"]}
     assert outbox.preview_content_backfill([source], blocked_native_session_ids=blocked)["eligible_messages"] == 1
     outbox.request_content_backfill([source], blocked_native_session_ids=blocked)
-    assert process_content_backfill({"collector_id": device_id, "sources": [source]}, outbox)["queued"] == 1
+    assert process_content_backfill({"collector_id": device_id, "sources": [source]}, outbox)["queued"] == 2  # session metadata + message revision
     messages = _messages(outbox)
     assert len(messages) == 3
     revised = next(message for message in messages
@@ -244,7 +244,7 @@ def test_deleting_during_queued_backfill_scrubs_outbox_and_blocks_later_units(tm
     assert any("private first" in row["event_json"] for row in outbox.pending())
 
     purged = outbox.block_session(source["id"], "deleted-session")
-    assert purged["rewritten_pending"] == 1
+    assert purged["rewritten_pending"] == 2  # native session metadata + message
     assert all("private" not in row["event_json"] for row in outbox.pending())
     for row in outbox.pending():
         Envelope.model_validate(json.loads(row["event_json"]))

@@ -15,7 +15,7 @@ def sample_local() -> list[dict]:
     for process in psutil.process_iter(["pid", "name", "create_time"]):
         try:
             name = (process.info["name"] or "").lower()
-            if not any(label in name for label in ("codex", "hermes")):
+            if not any(label in name for label in ("codex", "hermes", "antigravity")):
                 continue
             samples.append({"pid": process.pid, "create_time_ms": int(process.info["create_time"] * 1000),
                             "rss_bytes": process.memory_info().rss,

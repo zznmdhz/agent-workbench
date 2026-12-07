@@ -1,3 +1,26 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
-export default defineConfig({plugins:[react()],server:{proxy:{'/auth':'http://127.0.0.1:8765','/v1':'http://127.0.0.1:8765','/health':'http://127.0.0.1:8765'}}})
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    proxy: {
+      '/auth': 'http://127.0.0.1:8765',
+      '/v1': 'http://127.0.0.1:8765',
+      '/health': 'http://127.0.0.1:8765',
+    },
+  },
+  build: {
+    outDir: 'dist',
+    emptyOutDir: true,
+    target: 'es2022',
+    sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'react-vendor': ['react', 'react-dom', 'react-dom/client'],
+        },
+      },
+    },
+  },
+})

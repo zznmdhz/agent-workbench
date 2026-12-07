@@ -133,6 +133,9 @@ def test_web_usage_query_accepts_january_to_september_and_agent_filter(tmp_path:
     client = TestClient(create_app(tmp_path / "web.db", desktop_mode=True),
                         base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
     assert client.get("/auth/me").status_code == 200
+    # Queries are read-only. Populate the synthetic native fixtures explicitly.
+    from awb import archive
+    archive.refresh(client.app.state.db, force=True)
     response = client.get("/v1/mvp/usage", params={"day": "2026-01-01", "through": "2026-09-26",
                                                      "tz": "UTC"})
     assert response.status_code == 200

@@ -131,8 +131,8 @@ def pair(server: str, code: str, name: str = platform.node(),
 @app.command("add-source")
 def add_source(agent: str, root: Path, profile: str = "default",
                policy: str = "stats_only", config: Path = Path(".local/collector.json")):
-    if agent not in {"codex", "hermes"} or policy not in {"full_content", "stats_only", "excluded"}:
-        raise typer.BadParameter("Agent must be codex/hermes and policy full_content/stats_only/excluded")
+    if agent not in {"codex", "hermes", "antigravity"} or policy not in {"full_content", "stats_only", "excluded"}:
+        raise typer.BadParameter("Agent must be codex/hermes/antigravity and policy full_content/stats_only/excluded")
     value = _config(config)
     path = root.expanduser().resolve()
     if not path.exists():

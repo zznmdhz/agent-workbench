@@ -29,7 +29,7 @@ def _fixture(tmp_path: Path):
             VALUES(?,?,?,?,?,?,?,?)""", (sid, source, "native-abcdef1234", "codex", device,
             "C:/Documents/github", "2026-09-22T23:00:00.000Z", "2026-09-23T12:30:00.000Z"))
     client = TestClient(app)
-    csrf = client.post("/auth/login", json={"password": "correct-horse-battery-staple"}).json()["csrf"]
+    csrf = client.get("/auth/me").json()["csrf"]
     return app, db, client, csrf, device, source, sid
 
 

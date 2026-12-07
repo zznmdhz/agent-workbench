@@ -31,7 +31,7 @@ def test_local_setup_discovers_sources_once_and_defaults_to_stats_only(tmp_path:
         assert conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0] == 2
     initialize_owner(db, "correct-horse-battery-staple")
     client = TestClient(create_app(tmp_path / "server.db"))
-    csrf = client.post("/auth/login", json={"password": "correct-horse-battery-staple"}).json()["csrf"]
+    csrf = client.get("/auth/me").json()["csrf"]
     source_id = first["sources"][0]["id"]
     changed = client.post(f"/v1/local/sources/{source_id}/policy",
                           headers={"x-awb-csrf": csrf}, json={"content_policy": "full_content"})
@@ -73,7 +73,7 @@ def test_terminal_before_start_backfills_duration_and_stats_exclude_child(tmp_pa
     assert calculate(db, "2026-09-22", "Asia/Hong_Kong", through="2026-09-23")["metrics"][2]["value"] == 2
     initialize_owner(db, "correct-horse-battery-staple")
     client = TestClient(create_app(tmp_path / "server.db"))
-    assert client.post("/auth/login", json={"password": "correct-horse-battery-staple"}).status_code == 200
+    assert client.get("/auth/me").status_code == 200
     assert client.get("/v1/stats", params={"day": "2026-09-23", "through": "2026-09-23"}).status_code == 200
     assert client.get("/v1/timeline", params={"day": "2026-09-23", "device_ids": device}).json()["items"]
     evidence = client.get("/v1/stats/contributors", params={"metric_id": "settled_duration_ms", "day": "2026-09-23"}).json()
@@ -131,7 +131,7 @@ def test_search_finds_stats_only_session_by_title_and_path(tmp_path: Path):
         conn.execute("INSERT INTO sessions(id,source_id,native_id,agent,device_id,title,cwd,last_activity) VALUES(?,?,?,?,?,?,?,?)",
                      (session, source, "native", "codex", device, "设计看板", "B:/Sync_AI/AgentWorkbench", "2026-09-23T01:00:00Z"))
     client = TestClient(app)
-    assert client.post("/auth/login", json={"password": "correct-horse-battery-staple"}).status_code == 200
+    assert client.get("/auth/me").status_code == 200
     for term in ("看板", "AgentWorkbench"):
         response = client.get("/v1/search", params={"q": term})
         assert response.status_code == 200

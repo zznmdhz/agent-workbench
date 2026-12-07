@@ -14,7 +14,7 @@ import platform
 import sqlite3
 import sys
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +22,7 @@ from threading import Lock
 from uuid import uuid4
 
 from .db import Database
+from .archive_payload_codec import pack as pack_cold_payload, unpack as unpack_cold_payload
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS archive_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -89,6 +90,9 @@ CREATE TABLE IF NOT EXISTS archive_imports(
 _LOCK = Lock()
 _LAST_RUN: dict[str, float] = {}
 _PACKET_LIMIT = 512 * 1024
+_FACT_COUNTS_CACHE: OrderedDict[str, tuple[tuple, dict[str, int]]] = OrderedDict()
+_FACT_COUNTS_LOCK = Lock()
+_FACT_COUNTS_MAX = 16
 
 
 def utc_now() -> str:
@@ -183,7 +187,7 @@ def _upsert_local(conn: sqlite3.Connection, device_id: str, kind: str, agent: st
         return False
     cursor = conn.execute('''INSERT INTO archive_log(device_id,kind,agent,native_id,fact_id,
         occurred_at,payload_json,checksum) VALUES(?,?,?,?,?,?,?,?)''',
-        (device_id, kind, agent, native_id, fact_id, occurred_at, payload, checksum))
+        (device_id, kind, agent, native_id, fact_id, occurred_at, pack_cold_payload(payload), checksum))
     conn.execute('''INSERT INTO archive_facts(device_id,kind,agent,native_id,fact_id,
         occurred_at,payload_json,checksum,origin_seq) VALUES(?,?,?,?,?,?,?,?,?)
         ON CONFLICT(device_id,kind,agent,native_id,fact_id) DO UPDATE SET
@@ -393,8 +397,20 @@ def export_packets(db: Database, device_id: str) -> int:
         row = conn.execute("SELECT value FROM archive_settings WHERE key='last_exported_seq'").fetchone()
         after = int(row[0]) if row else 0
         device = dict(conn.execute('SELECT id,name,os FROM archive_devices WHERE id=?', (device_id,)).fetchone())
-        rows = [dict(r) for r in conn.execute(
-            'SELECT * FROM archive_log WHERE seq>? AND device_id=? ORDER BY seq', (after, device_id))]
+        high = conn.execute('SELECT coalesce(max(seq),0) FROM archive_log WHERE device_id=?', (device_id,)).fetchone()[0]
+    def rows():
+        cursor = after
+        while cursor < high:
+            with db.read() as conn:
+                page = [dict(r) for r in conn.execute(
+                    'SELECT * FROM archive_log WHERE seq>? AND seq<=? AND device_id=? ORDER BY seq LIMIT 128',
+                    (cursor, high, device_id))]
+            if not page:
+                return
+            for item in page:
+                item['payload_json'] = unpack_cold_payload(item['payload_json'])
+                yield item
+            cursor = page[-1]['seq']
     written = 0
     batch: list[dict] = []
     size = 0
@@ -419,7 +435,7 @@ def export_packets(db: Database, device_id: str) -> int:
                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(batch[-1]['seq']),))
         written += 1
         batch, size = [], 0
-    for row in rows:
+    for row in rows():
         size += len(row['payload_json'].encode('utf-8'))
         batch.append(row)
         if size >= _PACKET_LIMIT:
@@ -516,13 +532,31 @@ def refresh_if_empty(db: Database) -> None:
         refresh(db)
 
 
+def _device_fact_counts(db: Database, conn: sqlite3.Connection) -> dict[str, int]:
+    from .query_model import archive_watermark
+    key = str(db.path.resolve())
+    wm = archive_watermark(db)
+    with _FACT_COUNTS_LOCK:
+        cached = _FACT_COUNTS_CACHE.get(key)
+        if cached is not None and cached[0] == wm:
+            _FACT_COUNTS_CACHE.move_to_end(key)
+            return cached[1]
+    counts = {r['device_id']: r['count'] for r in conn.execute(
+        'SELECT device_id,count(*) AS count FROM archive_facts GROUP BY device_id')}
+    with _FACT_COUNTS_LOCK:
+        _FACT_COUNTS_CACHE[key] = (wm, counts)
+        _FACT_COUNTS_CACHE.move_to_end(key)
+        while len(_FACT_COUNTS_CACHE) > _FACT_COUNTS_MAX:
+            _FACT_COUNTS_CACHE.popitem(last=False)
+    return counts
+
+
 def status(db: Database) -> dict:
     device_id = local_device_id(db)
     with db.read() as conn:
         devices = [dict(r) for r in conn.execute('''SELECT id,name,os,last_seen,last_imported
             FROM archive_devices ORDER BY name,id''')]
-        counts = {r['device_id']: r['count'] for r in conn.execute(
-            'SELECT device_id,count(*) AS count FROM archive_facts GROUP BY device_id')}
+        counts = _device_fact_counts(db, conn)
     for row in devices:
         row['local'] = row['id'] == device_id
         row['facts'] = counts.get(row['id'], 0)

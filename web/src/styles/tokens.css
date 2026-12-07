@@ -1,0 +1,291 @@
+/* Precision Analytical Studio · Design Tokens (Light + Executive Dark) */
+:root {
+  color-scheme: light;
+
+  /* Surfaces */
+  --bg-canvas: #f6f7f9;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f8fafc;
+  --bg-muted: #f1f5f9;
+  --bg-hover: #eef2f6;
+  --bg-elevated: #ffffff;
+  --bg-topbar: rgba(255, 255, 255, 0.94);
+  --bg-dark-tip: #0f172a;
+  --tip-border: rgba(255, 255, 255, 0.12);
+
+  /* Borders */
+  --border-subtle: #e5e7eb;
+  --border-default: #d8dee6;
+  --border-strong: #cbd5e1;
+  --border-hairline: rgba(15, 23, 42, 0.06);
+
+  /* Typography */
+  --ink-primary: #0f172a;
+  --ink-secondary: #475569;
+  --ink-muted: #64748b;
+  --ink-faint: #94a3b8;
+
+  /* Active Pill Contrast */
+  --pill-active-bg: #0f172a;
+  --pill-active-fg: #ffffff;
+  --btn-primary-fg: #ffffff;
+
+  /* Brand & Accents */
+  --brand-600: #0f766e;
+  --brand-700: #115e59;
+  --brand-50: #f0fdfa;
+  --brand-100: #ccfbf1;
+
+  /* Platform Palette (Colorblind-safe) */
+  --agent-hermes: #0f766e;
+  --agent-hermes-soft: #ccfbf1;
+  --agent-hermes-ink: #115e59;
+  --agent-hermes-border: #99f6e4;
+
+  --agent-codex: #2563eb;
+  --agent-codex-soft: #dbeafe;
+  --agent-codex-ink: #1d4ed8;
+  --agent-codex-border: #bfdbfe;
+
+  --agent-antigravity: #7c3aed;
+  --agent-antigravity-soft: #ede9fe;
+  --agent-antigravity-ink: #6d28d9;
+  --agent-antigravity-border: #ddd6fe;
+
+  --agent-claude: #d97706;
+  --agent-claude-soft: #fef3c7;
+  --agent-claude-ink: #b45309;
+  --agent-claude-border: #fde68a;
+
+  --agent-default: #475569;
+  --agent-default-soft: #f1f5f9;
+  --agent-default-ink: #334155;
+  --agent-default-border: #cbd5e1;
+
+  /* Token Composition Palette */
+  --tok-fresh: #2563eb;
+  --tok-cache-read: #10b981;
+  --tok-cache-write: #f59e0b;
+  --tok-output: #8b5cf6;
+
+  /* Chart Multi-series & Axis Palette */
+  --chart-1: #2563eb;
+  --chart-2: #0f766e;
+  --chart-3: #7c3aed;
+  --chart-4: #d97706;
+  --chart-5: #e11d48;
+  --chart-6: #64748b;
+  --chart-axis: #cbd5e1;
+  --chart-grid: #e5e7eb;
+  --chart-grid-faint: #f1f5f9;
+  --chart-crosshair: #0f172a;
+  --hour-bar: #93c5fd;
+  --hour-bar-hover: #2563eb;
+
+  /* Heatmap Sequential Ramp (Teal-Emerald Precision Scale) */
+  --heat-0: #eef2f6;
+  --heat-1: #ccfbf1;
+  --heat-2: #5eead4;
+  --heat-3: #14b8a6;
+  --heat-4: #0f766e;
+  --heat-5: #134e4a;
+  --heat-ink-0: #64748b;
+  --heat-ink-1: #115e59;
+  --heat-ink-2: #115e59;
+  --heat-ink-3: #ffffff;
+  --heat-ink-4: #ffffff;
+  --heat-ink-5: #ffffff;
+  --heat-future-a: #f1f5f9;
+  --heat-future-b: #e2e8f0;
+  --heat-cell-border: rgba(15, 23, 42, 0.06);
+
+  /* Semantic States */
+  --ok-fg: #047857;
+  --ok-bg: #ecfdf5;
+  --ok-border: #a7f3d0;
+  --warn-fg: #b45309;
+  --warn-bg: #fffbeb;
+  --warn-border: #fde68a;
+  --err-fg: #b91c1c;
+  --err-bg: #fef2f2;
+  --err-border: #fecaca;
+  --err-hover-bg: #fee2e2;
+  --info-fg: #1d4ed8;
+  --info-bg: #eff6ff;
+  --info-border: #bfdbfe;
+  --info-hover-bg: #dbeafe;
+
+  /* Conversation & Markdown */
+  --msg-user-bg: #f0f9ff;
+  --msg-user-border: #bae6fd;
+  --msg-user-accent: #0284c7;
+  --code-bg: #0f172a;
+  --code-head-bg: #1e293b;
+  --code-border: #273549;
+  --code-ink: #e2e8f0;
+  --inline-code-bg: #f1f5f9;
+  --inline-code-ink: #0f172a;
+  --syn-kw: #93c5fd;
+  --syn-str: #86efac;
+  --syn-com: #64748b;
+  --syn-num: #fcd34d;
+  --mark-bg: #fef08a;
+  --mark-ink: #0f172a;
+
+  /* Radii & Shadows */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 1px rgba(15, 23, 42, 0.02);
+  --shadow-hover: 0 6px 18px rgba(15, 23, 42, 0.07), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --shadow-tip: 0 12px 28px rgba(15, 23, 42, 0.22), 0 2px 6px rgba(15, 23, 42, 0.12);
+
+  /* Fonts */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Layout */
+  --max-width: 1440px;
+}
+
+/* Executive Dark Analytical Studio */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --bg-canvas: #0b1120;
+  --bg-surface: #111827;
+  --bg-subtle: #162032;
+  --bg-muted: #1e293b;
+  --bg-hover: #243247;
+  --bg-elevated: #162032;
+  --bg-topbar: rgba(11, 17, 32, 0.9);
+  --bg-dark-tip: #060b16;
+  --tip-border: rgba(148, 163, 184, 0.2);
+
+  /* Borders */
+  --border-subtle: #263348;
+  --border-default: #334155;
+  --border-strong: #475569;
+  --border-hairline: rgba(148, 163, 184, 0.12);
+
+  /* Typography */
+  --ink-primary: #f1f5f9;
+  --ink-secondary: #cbd5e1;
+  --ink-muted: #94a3b8;
+  --ink-faint: #64748b;
+
+  /* Active Pill Contrast */
+  --pill-active-bg: #14b8a6;
+  --pill-active-fg: #042f2e;
+  --btn-primary-fg: #042f2e;
+
+  /* Brand & Accents */
+  --brand-600: #14b8a6;
+  --brand-700: #2dd4bf;
+  --brand-50: rgba(20, 184, 166, 0.14);
+  --brand-100: rgba(45, 212, 191, 0.28);
+
+  /* Platform Palette (Dark-calibrated luminous tints) */
+  --agent-hermes: #2dd4bf;
+  --agent-hermes-soft: rgba(20, 184, 166, 0.16);
+  --agent-hermes-ink: #5eead4;
+  --agent-hermes-border: rgba(45, 212, 191, 0.35);
+
+  --agent-codex: #60a5fa;
+  --agent-codex-soft: rgba(59, 130, 246, 0.18);
+  --agent-codex-ink: #93c5fd;
+  --agent-codex-border: rgba(96, 165, 250, 0.36);
+
+  --agent-antigravity: #a78bfa;
+  --agent-antigravity-soft: rgba(139, 92, 246, 0.18);
+  --agent-antigravity-ink: #c4b5fd;
+  --agent-antigravity-border: rgba(167, 139, 250, 0.36);
+
+  --agent-claude: #fbbf24;
+  --agent-claude-soft: rgba(245, 158, 11, 0.18);
+  --agent-claude-ink: #fcd34d;
+  --agent-claude-border: rgba(251, 191, 36, 0.36);
+
+  --agent-default: #94a3b8;
+  --agent-default-soft: rgba(148, 163, 184, 0.14);
+  --agent-default-ink: #cbd5e1;
+  --agent-default-border: rgba(148, 163, 184, 0.3);
+
+  /* Token Composition Palette */
+  --tok-fresh: #60a5fa;
+  --tok-cache-read: #34d399;
+  --tok-cache-write: #fbbf24;
+  --tok-output: #a78bfa;
+
+  /* Chart Multi-series & Axis Palette */
+  --chart-1: #60a5fa;
+  --chart-2: #2dd4bf;
+  --chart-3: #a78bfa;
+  --chart-4: #fbbf24;
+  --chart-5: #fb7185;
+  --chart-6: #94a3b8;
+  --chart-axis: #334155;
+  --chart-grid: #1e293b;
+  --chart-grid-faint: #192234;
+  --chart-crosshair: #cbd5e1;
+  --hour-bar: #3b82f6;
+  --hour-bar-hover: #60a5fa;
+
+  /* Heatmap Sequential Ramp (Dark Emerald-Teal Luminance Scale) */
+  --heat-0: #1e293b;
+  --heat-1: #134e4a;
+  --heat-2: #115e59;
+  --heat-3: #0f766e;
+  --heat-4: #14b8a6;
+  --heat-5: #2dd4bf;
+  --heat-ink-0: #64748b;
+  --heat-ink-1: #99f6e4;
+  --heat-ink-2: #ccfbf1;
+  --heat-ink-3: #f0fdfa;
+  --heat-ink-4: #042f2e;
+  --heat-ink-5: #042f2e;
+  --heat-future-a: #162032;
+  --heat-future-b: #1e293b;
+  --heat-cell-border: rgba(148, 163, 184, 0.12);
+
+  /* Semantic States */
+  --ok-fg: #34d399;
+  --ok-bg: rgba(16, 185, 129, 0.14);
+  --ok-border: rgba(52, 211, 153, 0.32);
+  --warn-fg: #fbbf24;
+  --warn-bg: rgba(245, 158, 11, 0.14);
+  --warn-border: rgba(251, 191, 36, 0.32);
+  --err-fg: #f87171;
+  --err-bg: rgba(239, 68, 68, 0.14);
+  --err-border: rgba(248, 113, 113, 0.34);
+  --err-hover-bg: rgba(239, 68, 68, 0.24);
+  --info-fg: #93c5fd;
+  --info-bg: rgba(59, 130, 246, 0.15);
+  --info-border: rgba(96, 165, 250, 0.32);
+  --info-hover-bg: rgba(59, 130, 246, 0.25);
+
+  /* Conversation & Markdown */
+  --msg-user-bg: rgba(14, 165, 233, 0.11);
+  --msg-user-border: rgba(56, 189, 248, 0.28);
+  --msg-user-accent: #38bdf8;
+  --code-bg: #070d19;
+  --code-head-bg: #111c30;
+  --code-border: #263348;
+  --code-ink: #e2e8f0;
+  --inline-code-bg: #1e293b;
+  --inline-code-ink: #e2e8f0;
+  --syn-kw: #93c5fd;
+  --syn-str: #6ee7b7;
+  --syn-com: #64748b;
+  --syn-num: #fcd34d;
+  --mark-bg: rgba(250, 204, 21, 0.35);
+  --mark-ink: #fef08a;
+
+  /* Shadows */
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.36), 0 0 0 1px rgba(148, 163, 184, 0.04);
+  --shadow-hover: 0 10px 26px rgba(0, 0, 0, 0.48), 0 2px 6px rgba(0, 0, 0, 0.32);
+  --shadow-tip: 0 14px 32px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(148, 163, 184, 0.18);
+}

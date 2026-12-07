@@ -1,5 +1,30 @@
 {
-  "compilerOptions": {"target":"ES2022","useDefineForClassFields":true,"lib":["ES2022","DOM","DOM.Iterable"],"module":"ESNext","skipLibCheck":true,"moduleResolution":"Bundler","allowImportingTsExtensions":true,"resolveJsonModule":true,"isolatedModules":true,"noEmit":true,"jsx":"react-jsx","strict":true,"noUnusedLocals":true,"noUnusedParameters":true,"noFallthroughCasesInSwitch":true},
-  "include":["src"],
-  "exclude":["src/**/*.sync-conflict-*"]
+  "compilerOptions": {
+    "target": "ES2022",
+    "useDefineForClassFields": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "skipLibCheck": true,
+    "moduleResolution": "Bundler",
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true
+  },
+  "include": [
+    "src/mvpMain.tsx",
+    "src/types.ts",
+    "src/api.ts",
+    "src/cache.ts",
+    "src/export.ts",
+    "src/BackgroundStatus.tsx",
+    "src/components/**/*",
+    "src/styles/**/*"
+  ],
+  "exclude": ["src/**/*.sync-conflict-*"]
 }

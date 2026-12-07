@@ -19,7 +19,7 @@ from .db import Database
 from .mvp_usage import codex_home, sync_codex_usage
 
 _CLAUDE_LOCK = Lock()
-AGENTS = {"codex", "claude", "hermes"}
+AGENTS = {"codex", "claude", "hermes", "antigravity"}
 CLAUDE_PARSER_VERSION = "claude-message-v3"
 FIELDS = ("requests", "input_tokens", "fresh_input_tokens", "cached_input_tokens",
           "cache_creation_tokens", "output_tokens", "total_tokens")
@@ -304,6 +304,8 @@ def dashboard(db: Database, day: str, through: str, tz: str, *, agent: str | Non
                    "earliest": min(hermes_dates).isoformat() if hermes_dates else None,
                    "latest": max(hermes_dates).isoformat() if hermes_dates else None,
                    "partial_rows": hermes_partial, "undated_rows": hermes_undated},
+        "antigravity": {"status": "source_missing", "precision": "request", "files": 0,
+                        "deferred": 0, "earliest": None, "latest": None},
     }
     for name, values in sources.items():
         source_meta[name].update(values)
@@ -349,6 +351,8 @@ def session_requests(db: Database, agent: str, native_id: str, day: str, through
                             "occurred_at": last.isoformat(), "first_seen": first.isoformat(),
                             "model": row["model"] or "unknown", "precision": "session_model_aggregate", **values})
         return {"items": results[:limit], "count": len(results), "precision": "session_model_aggregate"}
+    if agent == "antigravity":
+        return {"items": [], "count": 0, "precision": "request"}
     table = "mvp_usage_requests" if agent == "codex" else "mvp_claude_requests"
     condition = "native_session_id=? AND occurred_at>=? AND occurred_at<?"
     params: list = [native_id, start.isoformat().replace("+00:00", "Z"), end.isoformat().replace("+00:00", "Z")]

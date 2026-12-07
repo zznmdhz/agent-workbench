@@ -19,6 +19,7 @@ def discover_sources(home: Path | None = None, local_app_data: Path | None = Non
     if local_app_data is None:
         local_app_data = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
     candidates.append(("hermes", local_app_data / "hermes" / "state.db"))
+    candidates.append(("antigravity", home / ".gemini" / "antigravity"))
     return [(agent, path.resolve()) for agent, path in candidates if path.exists()]
 
 
