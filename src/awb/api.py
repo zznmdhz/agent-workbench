@@ -224,6 +224,8 @@ def create_app(db_path: str | Path | None = None, *, desktop_mode: bool = False)
     @asynccontextmanager
     async def session_catalog_lifespan(_app):
         start_session_catalog()
+        if os.environ.get("AWB_SERVER_STARTED_AT"):
+            os.environ["AWB_SERVER_READY_AT"] = datetime.now(timezone.utc).isoformat()
         try:
             yield
         finally:

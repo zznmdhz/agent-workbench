@@ -4,6 +4,9 @@ from datetime import datetime,timezone
 import os,sys,json,sqlite3
 from contextlib import closing
 
+_UNREACHABLE_ERRORS = frozenset({'ConnectError', 'ConnectTimeout', 'RemoteProtocolError'})
+_BOOT_GRACE_SECONDS = 45.0
+
 def status(db,device_id=None):
     result={'checked_at':datetime.now(timezone.utc).isoformat(),'coverage':'received_sources_only',
             'status':'unknown','duration_basis':'estimated_message_intervals'}
@@ -22,7 +25,8 @@ def status(db,device_id=None):
     p=runtime/'logs/realtime-status.json'
     if p.is_file() and not p.is_symlink() and p.stat().st_size<128000:
         try:
-            live=json.loads(p.read_text());at=datetime.fromisoformat(live['finished_at'].replace('Z','+00:00'));age=(datetime.now(timezone.utc)-at).total_seconds()
+            now_utc=datetime.now(timezone.utc)
+            live=json.loads(p.read_text());at=datetime.fromisoformat(live['finished_at'].replace('Z','+00:00'));age=(now_utc-at).total_seconds()
             local_ids={live.get('collector_device_id')}
             with db.read() as c:
                 if c.execute("SELECT 1 FROM sqlite_master WHERE name='raw_archive_sources'").fetchone():
@@ -34,12 +38,20 @@ def status(db,device_id=None):
                 return result
             result.update({k:live.get(k) for k in ['realtime_pending','history_pending','received_waiting_ack','native_message_at','error_class','scan_backlog','last_ok_at','consecutive_errors']});result['local_transport_status']=live.get('status');result['local_transport_age_seconds']=round(age,1)
             boot_grace=False
-            started_raw=os.environ.get('AWB_SERVER_STARTED_AT')
-            if started_raw and live.get('status')!='ok' and live.get('error_class')=='ConnectError':
+            boot_raw=os.environ.get('AWB_SERVER_READY_AT') or os.environ.get('AWB_SERVER_STARTED_AT')
+            if boot_raw:
                 try:
-                    started_at=datetime.fromisoformat(started_raw.replace('Z','+00:00'))
-                    if at<started_at and (datetime.now(timezone.utc)-started_at).total_seconds()<30:
-                        boot_grace=True
+                    boot_at=datetime.fromisoformat(boot_raw.replace('Z','+00:00'))
+                    uptime=(now_utc-boot_at).total_seconds()
+                    is_pre_boot=(at<=boot_at) if os.environ.get('AWB_SERVER_READY_AT') else (at<boot_at)
+                    if is_pre_boot and 0<=uptime<_BOOT_GRACE_SECONDS:
+                        # Suppress false red alerts during post-restart collector reconnect window:
+                        # either an unreachable error while the server was stopped, or a stale status
+                        # written before sleep/shutdown. Genuine post-boot errors still report red.
+                        if (live.get('status')!='ok' and live.get('error_class') in _UNREACHABLE_ERRORS) or (
+                            live.get('status')=='ok' and age>=120
+                        ):
+                            boot_grace=True
                 except ValueError:
                     pass
             if boot_grace:

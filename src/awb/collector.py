@@ -717,6 +717,11 @@ class Outbox:
         with closing(self.connect()) as db:
             return db.execute("SELECT COUNT(*) FROM outbox WHERE state='pending'").fetchone()[0]
 
+    def min_unacked_seq(self) -> int | None:
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT MIN(seq) FROM outbox WHERE state<>'acked'").fetchone()
+            return int(row[0]) if row and row[0] is not None else None
+
     def settle(self, receipts: list[dict], durable_ack: int) -> None:
         acked_seqs: set[int] = set()
         with self._write_tx() as db:
@@ -1887,6 +1892,9 @@ def _send_pending_locked(config: dict, outbox: Outbox, *, prefer_realtime: bool 
         return {"sent": 0, "pending": outbox.count_pending()}
     body = {"batch_id": str(uuid4()), "collector_id": config["collector_id"],
             "outbox_epoch": outbox.epoch(), "entries": []}
+    min_unacked = outbox.min_unacked_seq()
+    if min_unacked is not None:
+        body["min_unacked_seq"] = min_unacked
     for row in pending:
         body["entries"].append({"seq": row["seq"], "observation": json.loads(row["observation_json"]),
                                 "event": json.loads(row["event_json"])})

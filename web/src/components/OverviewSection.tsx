@@ -496,15 +496,14 @@ export function OverviewSection({
     [agentList, sources],
   )
 
-  const missingCacheTotal = useMemo(
-    () =>
-      agentList.reduce(
-        (acc, k) =>
-          acc + (sources[k]?.missing_cache_read || 0) + (sources[k]?.missing_cache_write || 0),
-        0,
-      ),
-    [agentList, sources],
-  )
+  const missingCacheTotal = useMemo(() => {
+    const scopeAgents = agent ? [agent] : agentList
+    return scopeAgents.reduce(
+      (acc, k) =>
+        acc + (sources[k]?.missing_cache_read || 0) + (sources[k]?.missing_cache_write || 0),
+      0,
+    )
+  }, [agent, agentList, sources])
 
   const qualityIssuesCount =
     (data?.unattributed_tokens ? 1 : 0) +
@@ -694,7 +693,7 @@ export function OverviewSection({
           <div className="awbKpiLabel">
             <span>缓存效率（Cache Hit Rate）</span>
             {missingCacheTotal > 0 && (
-              <span className="awbTag is-warn" title={`有 ${fmt(missingCacheTotal)} 条原始记录缺失缓存字段，不补算`}>
+              <span className="awbTag is-warn" title={`当前时段有 ${fmt(missingCacheTotal)} 条原始记录缺失缓存字段，不补算`}>
                 缺字段
               </span>
             )}

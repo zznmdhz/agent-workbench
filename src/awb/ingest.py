@@ -28,9 +28,23 @@ def server_epoch(db: Database) -> str:
         return value
 
 
-def _acks(conn, device_id: str, epoch: str) -> tuple[int, int]:
+def _acks(conn, device_id: str, epoch: str, min_unacked_seq: int | None = None) -> tuple[int, int]:
     row = conn.execute("SELECT durable_ack,projected_ack FROM streams WHERE collector_id=? AND epoch=?", (device_id, epoch)).fetchone()
     ack = row["durable_ack"]
+    if min_unacked_seq is not None and min_unacked_seq > ack + 1:
+        # The collector asserts no unacked outbox row exists below min_unacked_seq
+        # (for example, an SQLite AUTOINCREMENT rollback left a permanent sequence gap).
+        # Safely bridge the void only when the server has no unsettled delivery in
+        # (ack, min_unacked_seq), never skipping a quarantined_pending record.
+        unsettled = conn.execute(
+            """SELECT 1 FROM deliveries
+               WHERE collector_id=? AND epoch=? AND seq>? AND seq<?
+                 AND status NOT IN ('accepted','duplicate','ignored_tombstoned','quarantined_resolved')
+               LIMIT 1""",
+            (device_id, epoch, ack, min_unacked_seq),
+        ).fetchone()
+        if unsettled is None:
+            ack = min_unacked_seq - 1
     while True:
         rows = conn.execute(
             "SELECT seq,status FROM deliveries WHERE collector_id=? AND epoch=? AND seq>? ORDER BY seq LIMIT 2000",
@@ -144,7 +158,7 @@ def receive_batch(db: Database, device_id: str, batch: Batch) -> dict:
         # rolls the whole batch back; the collector must retry rather than receive
         # a successful ACK for data the MVP will never display.
         raw_archive.project_raw_conn(conn, after_rowid=before_rowid)
-        durable, projected = _acks(conn, device_id, epoch)
+        durable, projected = _acks(conn, device_id, epoch, min_unacked_seq=batch.min_unacked_seq)
     return {"receipts": receipts, "durable_ack_seq": durable, "projected_ack_seq": projected, "server_epoch": current_server_epoch}
 
 

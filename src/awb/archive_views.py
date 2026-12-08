@@ -206,6 +206,8 @@ def usage(db: Database, day: str, through: str, tz: str, *, agent: str | None = 
         high_context_all = []
         hermes_partial = 0
         unknown_requests=defaultdict(int)
+        missing_cache_read_range=defaultdict(int)
+        missing_cache_write_range=defaultdict(int)
         unattributed_heat=0
         pricing = load_pricing(db)
         rate_cache: dict[tuple[str, str], dict | None] = {}
@@ -240,6 +242,11 @@ def usage(db: Database, day: str, through: str, tz: str, *, agent: str | None = 
                 at, values = point
                 count_unknown=int(_request_count_unknown(row))
                 unknown_requests[name] += count_unknown
+                if name == 'hermes':
+                    if row.get('cache_read_tokens') is None:
+                        missing_cache_read_range[name] += 1
+                    if row.get('cache_write_tokens') is None:
+                        missing_cache_write_range[name] += 1
                 _add(sources[name], values)
                 if agent not in (None, name):
                     continue
@@ -335,8 +342,10 @@ def usage(db: Database, day: str, through: str, tz: str, *, agent: str | None = 
                                  'files': 0, 'deferred': hermes_partial if name == 'hermes' else 0,
                                  'earliest': info.get('earliest'), 'latest': info.get('latest'),
                                  'partial_rows': hermes_partial if name == 'hermes' else 0,
-                                 'missing_cache_read': info.get('missing_cache_read', 0) if name == 'hermes' else 0,
-                                 'missing_cache_write': info.get('missing_cache_write', 0) if name == 'hermes' else 0,
+                                 'missing_cache_read': missing_cache_read_range[name] if name == 'hermes' else 0,
+                                 'missing_cache_write': missing_cache_write_range[name] if name == 'hermes' else 0,
+                                 'all_time_missing_cache_read': info.get('missing_cache_read', 0) if name == 'hermes' else 0,
+                                 'all_time_missing_cache_write': info.get('missing_cache_write', 0) if name == 'hermes' else 0,
                                  'unknown_call_count_rows': info.get('unknown_call_count_rows', 0),
                                  'counter_intervals': intervals, 'unallocated_rows': info.get('unallocated_rows', 0)}
         result_sessions = [{'native_id': key[2], **value} for key, value in

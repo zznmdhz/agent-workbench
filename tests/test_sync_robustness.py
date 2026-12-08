@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
-from awb import collector, db as db_mod, freshness, ingest, raw_archive, realtime
+from awb import archive, archive_views, collector, db as db_mod, freshness, ingest, models, raw_archive, realtime
 
 
 def _write_jsonl(path: Path, records: list[dict]) -> None:
@@ -269,6 +269,195 @@ class SyncRobustnessTest(unittest.TestCase):
         self.assertTrue(auto["vacuumed"])
         with closing(outbox.connect()) as c:
             self.assertEqual([r[0] for r in c.execute("SELECT seq FROM outbox ORDER BY seq")], [11, 12])
+
+    def test_ingest_acks_bridges_permanent_autoincrement_gap_but_never_skips_quarantine(self):
+        dev = str(uuid4())
+        epoch = str(uuid4())
+        now = "2026-12-08T01:00:00Z"
+        with self.db.tx() as conn:
+            conn.execute(
+                "INSERT INTO devices(id,name,os,environment,token_hash,registered_at) VALUES(?,?,?,?,?,?)",
+                (dev, "mini", "Darwin", "local", "hash-2", now),
+            )
+            conn.execute(
+                "INSERT INTO streams(collector_id,epoch,durable_ack,projected_ack,server_epoch) VALUES(?,?,?,?,?)",
+                (dev, epoch, 10, 10, str(uuid4())),
+            )
+            # Deliveries exist at 15..20, leaving a permanent void at 11..14
+            conn.executemany(
+                "INSERT INTO deliveries(collector_id,epoch,seq,event_id,body_hash,status,receipt_id,received_at) VALUES(?,?,?,?,?,?,?,?)",
+                [(dev, epoch, seq, f"ev-{seq}", "bh", "accepted", f"rcpt-{seq}", now) for seq in range(15, 21)],
+            )
+            # Without min_unacked_seq, durable_ack stays stuck at 10
+            durable_stuck, _ = ingest._acks(conn, dev, epoch)
+            self.assertEqual(durable_stuck, 10)
+            # With min_unacked_seq=15, the empty void 11..14 is bridged and 15..20 advance cleanly
+            durable_healed, projected_healed = ingest._acks(conn, dev, epoch, min_unacked_seq=15)
+            self.assertEqual(durable_healed, 20)
+            self.assertEqual(projected_healed, 20)
+
+        # Safety check: never skip a quarantined_pending delivery inside the range
+        epoch2 = str(uuid4())
+        with self.db.tx() as conn:
+            conn.execute(
+                "INSERT INTO streams(collector_id,epoch,durable_ack,projected_ack,server_epoch) VALUES(?,?,?,?,?)",
+                (dev, epoch2, 10, 10, str(uuid4())),
+            )
+            conn.execute(
+                "INSERT INTO deliveries(collector_id,epoch,seq,event_id,body_hash,status,receipt_id,received_at) VALUES(?,?,?,?,?,?,?,?)",
+                (dev, epoch2, 12, "ev-q12", "bh", "quarantined_pending", "rcpt-q12", now),
+            )
+            conn.execute(
+                "INSERT INTO deliveries(collector_id,epoch,seq,event_id,body_hash,status,receipt_id,received_at) VALUES(?,?,?,?,?,?,?,?)",
+                (dev, epoch2, 15, "ev-a15", "bh", "accepted", "rcpt-a15", now),
+            )
+            durable_safe, _ = ingest._acks(conn, dev, epoch2, min_unacked_seq=15)
+            self.assertEqual(durable_safe, 10)
+
+        # Outbox.min_unacked_seq() returns the minimum seq of non-acked rows
+        outbox = collector.Outbox(self.root / "outbox-gap.db")
+        self.assertIsNone(outbox.min_unacked_seq())
+        sid = str(uuid4())
+        facts = [
+            collector.make_event(
+                sid, f"s-{i}", "session.observed", "session", f"r-{i}", 0, now,
+                {"title": f"S{i}", "cwd": "/tmp", "created_at": now}, dev, None,
+            )
+            for i in range(4)
+        ]
+        outbox.append(sid, "loc-gap", 4, "fp-gap", "s-0", facts)
+        self.assertEqual(outbox.min_unacked_seq(), 1)
+        outbox.settle(
+            [{"seq": 1, "status": "accepted", "receipt_id": "r1"},
+             {"seq": 2, "status": "accepted", "receipt_id": "r2"}],
+            durable_ack=2,
+        )
+        self.assertEqual(outbox.min_unacked_seq(), 3)
+
+    def test_freshness_boot_grace_handles_ready_at_unreachable_and_stale_sleep(self):
+        runtime_dir = self.root / "runtime2"
+        (runtime_dir / "logs").mkdir(parents=True, exist_ok=True)
+        status_file = runtime_dir / "logs" / "realtime-status.json"
+        now = datetime.now(timezone.utc)
+
+        # ConnectTimeout right before AWB_SERVER_READY_AT, within 45s grace -> catching_up
+        status_file.write_text(json.dumps({
+            "status": "error",
+            "error_class": "ConnectTimeout",
+            "finished_at": (now - timedelta(seconds=36)).isoformat(),
+            "realtime_pending": 5,
+            "history_pending": 0,
+            "received_waiting_ack": 0,
+            "collector_device_id": "dev-1",
+            "scans": [],
+        }), encoding="utf-8")
+        with patch.dict(os.environ, {
+            "AWB_RUNTIME_ROOT": str(runtime_dir),
+            "AWB_SERVER_READY_AT": (now - timedelta(seconds=35)).isoformat(),
+        }):
+            res = freshness.status(self.db)
+        self.assertEqual(res["status"], "catching_up")
+
+        # Stale ok status written before sleep/shutdown -> catching_up during boot grace
+        status_file.write_text(json.dumps({
+            "status": "ok",
+            "error_class": None,
+            "finished_at": (now - timedelta(seconds=600)).isoformat(),
+            "realtime_pending": 0,
+            "history_pending": 0,
+            "received_waiting_ack": 0,
+            "collector_device_id": "dev-1",
+            "scans": [],
+        }), encoding="utf-8")
+        with patch.dict(os.environ, {
+            "AWB_RUNTIME_ROOT": str(runtime_dir),
+            "AWB_SERVER_READY_AT": (now - timedelta(seconds=10)).isoformat(),
+        }):
+            res_sleep = freshness.status(self.db)
+        self.assertEqual(res_sleep["status"], "catching_up")
+
+        # Post-ready ConnectError -> genuine transport_stale_or_error
+        status_file.write_text(json.dumps({
+            "status": "error",
+            "error_class": "ConnectError",
+            "finished_at": (now - timedelta(seconds=2)).isoformat(),
+            "realtime_pending": 5,
+            "history_pending": 0,
+            "received_waiting_ack": 0,
+            "collector_device_id": "dev-1",
+            "scans": [],
+        }), encoding="utf-8")
+        with patch.dict(os.environ, {
+            "AWB_RUNTIME_ROOT": str(runtime_dir),
+            "AWB_SERVER_READY_AT": (now - timedelta(seconds=10)).isoformat(),
+        }):
+            res_err = freshness.status(self.db)
+        self.assertEqual(res_err["status"], "transport_stale_or_error")
+
+    def test_archive_views_missing_cache_is_scoped_to_selected_date_range(self):
+        archive.initialize(self.db)
+        dev = str(uuid4())
+        src = str(uuid4())
+        epoch = str(uuid4())
+        with self.db.tx() as conn:
+            conn.execute(
+                "INSERT INTO devices(id,name,os,environment,token_hash,registered_at) VALUES(?,?,?,?,?,?)",
+                (dev, "mini", "Darwin", "local", "h", "2026-11-01T00:00:00Z"),
+            )
+            conn.execute(
+                "INSERT INTO sources(id,device_id,agent,profile,capability_json,created_at) VALUES(?,?,?,?,?,?)",
+                (src, dev, "hermes", "default", json.dumps({"content_policy": "full_content"}), "2026-11-01T00:00:00Z"),
+            )
+        old_usage = {
+            "usage_key": "k-old",
+            "quantity_semantics": "aggregate",
+            "coverage_scope": "session_model",
+            "model": "deepseek-v4-flash",
+            "input_tokens": 1000,
+            "output_tokens": 200,
+            "cached_input_tokens": 500,
+            "cache_read_tokens": 500,
+            "cache_write_tokens": None,
+            "api_call_count": 3,
+            "first_seen": "2026-11-10T01:00:00Z",
+            "last_seen": "2026-11-10T01:10:00Z",
+            "total_tokens": 1200,
+        }
+        new_usage = {
+            "usage_key": "k-new",
+            "quantity_semantics": "aggregate",
+            "coverage_scope": "session_model",
+            "model": "deepseek-v4.1-flash",
+            "input_tokens": 2000,
+            "output_tokens": 300,
+            "cached_input_tokens": 1500,
+            "cache_read_tokens": 1500,
+            "cache_write_tokens": 0,
+            "api_call_count": 5,
+            "first_seen": "2026-12-08T01:00:00Z",
+            "last_seen": "2026-12-08T01:10:00Z",
+            "total_tokens": 2300,
+        }
+        obs = {"observed_at": "2026-12-08T01:10:00Z", "adapter_version": "test", "source_locator": {"kind": "source_cursor", "value": "loc"}}
+        entries = []
+        for idx, (sid, at, payload) in enumerate([
+            ("s-old", "2026-11-10T01:10:00Z", old_usage),
+            ("s-new", "2026-12-08T01:10:00Z", new_usage),
+        ], start=1):
+            ev = collector.make_event(src, sid, "usage.observed", payload["usage_key"], "1", None, at, payload, dev, None)
+            entries.append({"seq": idx, "observation": obs, "event": ev})
+        batch = models.Batch(batch_id=uuid4(), collector_id=dev, outbox_epoch=epoch, entries=entries, min_unacked_seq=1)
+        ingest.receive_batch(self.db, dev, batch)
+
+        today_view = archive_views.usage(self.db, "2026-12-08", "2026-12-08", "Asia/Shanghai")
+        self.assertGreater(today_view["sources"]["hermes"]["total_tokens"], 0)
+        self.assertEqual(today_view["sources"]["hermes"]["missing_cache_write"], 0)
+        self.assertEqual(today_view["sources"]["hermes"]["all_time_missing_cache_write"], 1)
+
+        old_view = archive_views.usage(self.db, "2026-11-10", "2026-11-10", "Asia/Shanghai")
+        self.assertGreater(old_view["sources"]["hermes"]["total_tokens"], 0)
+        self.assertEqual(old_view["sources"]["hermes"]["missing_cache_write"], 1)
+        self.assertEqual(old_view["sources"]["hermes"]["all_time_missing_cache_write"], 1)
 
 
 if __name__ == "__main__":

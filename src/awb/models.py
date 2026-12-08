@@ -116,6 +116,7 @@ class Batch(BaseModel):
     collector_id: UUID
     outbox_epoch: UUID
     entries: list[BatchEntry] = Field(min_length=1, max_length=500)
+    min_unacked_seq: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def unique_seq(self) -> "Batch":
