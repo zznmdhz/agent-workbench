@@ -32,8 +32,19 @@ def status(db,device_id=None):
             if device_id and ids[0] not in local_ids:
                 result['status']='remote_source_freshness_unavailable'
                 return result
-            result.update({k:live.get(k) for k in ['realtime_pending','history_pending','received_waiting_ack','native_message_at','error_class','scan_backlog']});result['local_transport_status']=live.get('status');result['local_transport_age_seconds']=round(age,1)
-            if live.get('status')!='ok' or age>=120:
+            result.update({k:live.get(k) for k in ['realtime_pending','history_pending','received_waiting_ack','native_message_at','error_class','scan_backlog','last_ok_at','consecutive_errors']});result['local_transport_status']=live.get('status');result['local_transport_age_seconds']=round(age,1)
+            boot_grace=False
+            started_raw=os.environ.get('AWB_SERVER_STARTED_AT')
+            if started_raw and live.get('status')!='ok' and live.get('error_class')=='ConnectError':
+                try:
+                    started_at=datetime.fromisoformat(started_raw.replace('Z','+00:00'))
+                    if at<started_at and (datetime.now(timezone.utc)-started_at).total_seconds()<30:
+                        boot_grace=True
+                except ValueError:
+                    pass
+            if boot_grace:
+                result['status']='catching_up'
+            elif live.get('status')!='ok' or age>=120:
                 result['status']='transport_stale_or_error'
             elif age>=45 or (live.get('realtime_pending') or 0)>0 or live.get('scan_backlog',False):
                 result['status']='catching_up'

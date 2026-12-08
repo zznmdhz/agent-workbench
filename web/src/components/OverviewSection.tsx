@@ -5,10 +5,12 @@ import {
   fmt,
   fmtCacheRate,
   fmtCompact,
+  fmtMoney,
   fmtPercent,
   fmtUsd,
   formatDateTime,
   formatDurationCompact,
+  formatRelative,
   formatTimeShort,
   friendlyDeviceName,
   requestCountLabel,
@@ -29,6 +31,9 @@ import {
   type Activity,
   type Agent,
   type ArchiveStatus,
+  type BudgetLimitStatus,
+  type BudgetStatus,
+  type DashboardTab,
   type Freshness,
   type HeatView,
   type OverviewSession,
@@ -38,6 +43,21 @@ import {
   type Trend,
   type Usage,
 } from '../types'
+
+function budgetStatusMeta(status: BudgetLimitStatus): { label: string; tone: string } {
+  switch (status) {
+    case 'exceeded':
+      return { label: '已超限', tone: 'is-err' }
+    case 'critical':
+      return { label: '临界预警', tone: 'is-err' }
+    case 'warn':
+      return { label: '达到预警', tone: 'is-warn' }
+    case 'ok':
+      return { label: '预算内', tone: 'is-ok' }
+    default:
+      return { label: '未设预算', tone: 'is-info' }
+  }
+}
 
 interface OverviewSectionProps {
   data: Usage | null
@@ -62,7 +82,9 @@ interface OverviewSectionProps {
   onDrillDownGlobal: (day: string, grain: 'day' | 'hour' | 'month') => void
   onInspectDaySessions: (day: string) => void
   onJumpToSession: (target: SessionJumpTarget) => void
-  onJumpToTab: (tab: 'models' | 'sessions') => void
+  onJumpToTab: (tab: DashboardTab) => void
+  budgetStatus?: BudgetStatus | null
+  onOpenBudget?: () => void
 }
 
 function niceMax(value: number): number {
@@ -436,6 +458,8 @@ export function OverviewSection({
   onInspectDaySessions,
   onJumpToSession,
   onJumpToTab,
+  budgetStatus = null,
+  onOpenBudget,
 }: OverviewSectionProps) {
   const summary = data?.summary
   const sources = data?.sources || {}
@@ -454,7 +478,14 @@ export function OverviewSection({
 
   const topSessions: OverviewSession[] = useMemo(() => {
     if (!data?.sessions?.length) return []
-    return [...data.sessions]
+    return data.sessions
+      .filter(
+        row =>
+          !(
+            (row.agent || '').toLowerCase() === 'antigravity' &&
+            (row.session_kind === 'internal' || row.session_source === 'subagent')
+          ),
+      )
       .sort((a, b) => b.total_tokens - a.total_tokens)
       .slice(0, 8)
   }, [data?.sessions])
@@ -759,7 +790,7 @@ export function OverviewSection({
       </section>
 
       {/* P1 Executive Insight Strip: Interactive vs Internal Split + Cost & Cache Savings */}
-      {(kindBreakdown || cost) && (
+      {(kindBreakdown || cost || budgetStatus) && (
         <section className="awbInsightGrid2" aria-label="归属拆解与等价算力估算">
           {/* Left Card: Interactive vs Internal Token Split */}
           <article className="awbCard awbInsightCard">
@@ -938,6 +969,124 @@ export function OverviewSection({
                 {cost.note && <p className="awbFinePrint">{cost.note}</p>}
               </>
             )}
+
+            {budgetStatus && (() => {
+              const currency = budgetStatus.config.currency_display || 'USD'
+              const fx = budgetStatus.fx_usd_to_cny || 7.25
+              const hasDayBudget = budgetStatus.today.budget_usd != null && budgetStatus.today.budget_usd > 0
+              const hasMonthBudget = budgetStatus.month.budget_usd != null && budgetStatus.month.budget_usd > 0
+              const primaryScope = hasDayBudget
+                ? {
+                    label: '今日预算',
+                    utilized: budgetStatus.today.utilized_usd,
+                    limit: budgetStatus.today.budget_usd,
+                    ratio: budgetStatus.today.utilization_ratio,
+                    status: budgetStatus.today.status,
+                  }
+                : hasMonthBudget
+                  ? {
+                      label: '本月预算',
+                      utilized: budgetStatus.month.utilized_usd,
+                      limit: budgetStatus.month.budget_usd,
+                      ratio: budgetStatus.month.utilization_ratio,
+                      status: budgetStatus.month.status,
+                    }
+                  : null
+              const secondaryScope =
+                hasDayBudget && hasMonthBudget
+                  ? {
+                      label: '本月',
+                      utilized: budgetStatus.month.utilized_usd,
+                      limit: budgetStatus.month.budget_usd,
+                      ratio: budgetStatus.month.utilization_ratio,
+                      status: budgetStatus.month.status,
+                    }
+                  : null
+              const openBudget = () => {
+                if (onOpenBudget) onOpenBudget()
+                else onJumpToTab('budget')
+              }
+              const badge = primaryScope ? budgetStatusMeta(primaryScope.status) : null
+              return (
+                <div className="awbOverviewBudgetStrip">
+                  <div className="awbOverviewBudgetTop">
+                    <div className="awbOverviewBudgetLeft">
+                      <span className="awbOverviewBudgetTitle">
+                        {primaryScope ? primaryScope.label : '实时预算监控'}
+                      </span>
+                      {badge ? (
+                        <span className={`awbTag ${badge.tone}`}>{badge.label}</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="awbLinkBtn awbOverviewBudgetCta"
+                          onClick={openBudget}
+                        >
+                          设置日/月预算
+                        </button>
+                      )}
+                      {budgetStatus.alerts.length > 0 && (
+                        <span className="awbTag is-err tnum">
+                          {budgetStatus.alerts.length} 条告警
+                        </span>
+                      )}
+                    </div>
+                    <button type="button" className="awbLinkBtn" onClick={openBudget}>
+                      进入预算与定价 →
+                    </button>
+                  </div>
+
+                  {primaryScope ? (
+                    <div className="awbOverviewBudgetProgress">
+                      <div className="awbOverviewBudgetNums tnum">
+                        <span>
+                          <strong>{fmtMoney(primaryScope.utilized, currency, fx, '$0.00')}</strong>
+                          {' / '}
+                          {fmtMoney(primaryScope.limit, currency, fx, '—')}
+                          {primaryScope.ratio != null && (
+                            <em>（{fmtPercent(primaryScope.ratio, 0)}）</em>
+                          )}
+                        </span>
+                        {secondaryScope && (
+                          <span className="awbMutedText">
+                            {secondaryScope.label}{' '}
+                            {fmtMoney(secondaryScope.utilized, currency, fx, '$0.00')} /{' '}
+                            {fmtMoney(secondaryScope.limit, currency, fx, '—')}
+                          </span>
+                        )}
+                      </div>
+                      <div className="awbBudgetBarTrack" aria-hidden="true">
+                        <div
+                          className={`awbBudgetBarFill is-${primaryScope.status}`}
+                          style={{
+                            width: `${Math.min(100, Math.max(0, (primaryScope.ratio || 0) * 100))}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="awbOverviewBudgetUnset tnum">
+                      <span>
+                        今日消耗 <b>{fmtMoney(budgetStatus.today.utilized_usd, currency, fx, '$0.00')}</b> · 本月累计{' '}
+                        <b>{fmtMoney(budgetStatus.month.utilized_usd, currency, fx, '$0.00')}</b>
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="awbOverviewBudgetFoot tnum">
+                    <span>
+                      币种 {currency} · 1 USD ≈ ¥{fx.toFixed(2)}
+                    </span>
+                    <span>
+                      官网定价同步：
+                      {budgetStatus.pricing_synced_at
+                        ? `${formatRelative(budgetStatus.pricing_synced_at)}（${formatTimeShort(budgetStatus.pricing_synced_at)}）`
+                        : '尚未同步'}
+                    </span>
+                  </div>
+                </div>
+              )
+            })()}
           </article>
         </section>
       )}
@@ -1111,6 +1260,7 @@ export function OverviewSection({
                                 device_id: row.device_id,
                                 day: end,
                                 title: row.title,
+                                session_kind: row.session_kind,
                               })
                             }
                           >
@@ -1378,6 +1528,7 @@ export function OverviewSection({
                           device_id: row.device_id,
                           day: dayOf(row.last_request),
                           title: row.title,
+                          session_kind: row.session_kind,
                         })
                       }
                     >

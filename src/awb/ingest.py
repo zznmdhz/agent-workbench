@@ -30,9 +30,21 @@ def server_epoch(db: Database) -> str:
 
 def _acks(conn, device_id: str, epoch: str) -> tuple[int, int]:
     row = conn.execute("SELECT durable_ack,projected_ack FROM streams WHERE collector_id=? AND epoch=?", (device_id, epoch)).fetchone()
-    old = row["durable_ack"]
-    receipts = {r["seq"]: r["status"] for r in conn.execute("SELECT seq,status FROM deliveries WHERE collector_id=? AND epoch=? AND seq>? ORDER BY seq LIMIT 1000", (device_id, epoch, old))}
-    ack = ack_prefix(old, receipts)
+    ack = row["durable_ack"]
+    while True:
+        rows = conn.execute(
+            "SELECT seq,status FROM deliveries WHERE collector_id=? AND epoch=? AND seq>? ORDER BY seq LIMIT 2000",
+            (device_id, epoch, ack),
+        ).fetchall()
+        if not rows:
+            break
+        receipts = {r["seq"]: r["status"] for r in rows}
+        nxt = ack_prefix(ack, receipts)
+        if nxt == ack:
+            break
+        ack = nxt
+        if len(rows) < 2000:
+            break
     # Projection runs in the same transaction as receipt persistence in v0.1.
     conn.execute("UPDATE streams SET durable_ack=?,projected_ack=? WHERE collector_id=? AND epoch=?", (ack, ack, device_id, epoch))
     return ack, ack

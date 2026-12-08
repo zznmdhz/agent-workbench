@@ -67,8 +67,27 @@ export function fmtUsd(
 ): string {
   if (amount === null || amount === undefined || Number.isNaN(amount)) return fallback
   if (amount === 0) return '$0.00'
-  if (Math.abs(amount) < 0.01) return `$${amount.toFixed(4)}`
-  return `$${usdFormatter.format(amount)}`
+  const sign = amount < 0 ? '-' : ''
+  const abs = Math.abs(amount)
+  if (abs < 0.01) return `${sign}$${abs.toFixed(4)}`
+  return `${sign}$${usdFormatter.format(abs)}`
+}
+
+export function fmtMoney(
+  usd: number | null | undefined,
+  currency: 'USD' | 'CNY',
+  fxRate: number,
+  fallback = '未定价',
+): string {
+  if (usd === null || usd === undefined || Number.isNaN(usd)) return fallback
+  const rate = fxRate > 0 && Number.isFinite(fxRate) ? fxRate : 7.25
+  const val = currency === 'CNY' ? usd * rate : usd
+  const sym = currency === 'CNY' ? '¥' : '$'
+  if (val === 0) return `${sym}0.00`
+  const sign = val < 0 ? '-' : ''
+  const abs = Math.abs(val)
+  if (abs < 0.01) return `${sign}${sym}${abs.toFixed(4)}`
+  return `${sign}${sym}${usdFormatter.format(abs)}`
 }
 
 export function requestCountLabel(row: Pick<Totals, 'requests' | 'request_count_unknown_rows'>): string {
@@ -385,6 +404,38 @@ export async function post<T>(path: string, body?: object, csrf?: string): Promi
       ...(csrf ? { 'x-awb-csrf': csrf } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
+  })
+  if (!r.ok) {
+    const text = await r.text().catch(() => '')
+    throw new Error(`${r.status}: ${text.slice(0, 160)}`)
+  }
+  return r.json() as Promise<T>
+}
+
+export async function put<T>(path: string, body?: object, csrf?: string): Promise<T> {
+  const r = await fetch(path, {
+    method: 'PUT',
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(csrf ? { 'x-awb-csrf': csrf } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  })
+  if (!r.ok) {
+    const text = await r.text().catch(() => '')
+    throw new Error(`${r.status}: ${text.slice(0, 160)}`)
+  }
+  return r.json() as Promise<T>
+}
+
+export async function del<T>(path: string, csrf?: string): Promise<T> {
+  const r = await fetch(path, {
+    method: 'DELETE',
+    credentials: 'same-origin',
+    headers: {
+      ...(csrf ? { 'x-awb-csrf': csrf } : {}),
+    },
   })
   if (!r.ok) {
     const text = await r.text().catch(() => '')

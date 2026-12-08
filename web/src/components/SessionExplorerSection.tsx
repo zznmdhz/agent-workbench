@@ -160,7 +160,7 @@ export function SessionExplorerSection({
         setSessionStart(startBound)
         setSessionEnd(endBound)
         setSessionAgent(jumpTarget.agent || '')
-        setSessionScope('all')
+        setSessionScope(jumpTarget.session_kind === 'internal' ? 'all' : 'conversation')
         setSessionSearch('')
         setSessionQuery('')
         setPendingSelect(jumpTarget)
@@ -222,6 +222,7 @@ export function SessionExplorerSection({
       through: sessionEnd,
       tz: DEFAULT_TZ,
       session_scope: sessionScope,
+      exclude_antigravity_subagents: 'true',
       search_in: sessionSearchIn,
       sort: sessionSort,
       min_text: String(sessionMinText),
@@ -597,7 +598,7 @@ export function SessionExplorerSection({
           <div>
             <h2>会话浏览器与深度检查器</h2>
             <p>
-              默认展示顶层对话（含来源未明历史记录）；按日期检索该时段内有活动的会话，点击右侧查看对话、逐请求 Token 与文件证据
+              默认展示顶层对话（含来源未明历史记录）；Antigravity 子代理 / 蜂群内部会话已自动从会话列表隐藏，但其 Token、用时与成本仍全量计入统计。按日期检索该时段内有活动的会话，点击右侧查看对话、逐请求 Token 与文件证据
             </p>
           </div>
           <span className="awbPillStatic tnum">

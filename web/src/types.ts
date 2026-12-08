@@ -1,7 +1,7 @@
 export type KnownAgent = 'codex' | 'claude' | 'hermes' | 'antigravity'
 export type Agent = KnownAgent | (string & {})
 
-export type DashboardTab = 'overview' | 'models' | 'sessions'
+export type DashboardTab = 'overview' | 'models' | 'budget' | 'sessions'
 
 export interface AgentMeta {
   id: string
@@ -153,6 +153,12 @@ export interface ModelCost {
   cache_savings_usd: number | null
   priced: boolean
   tier?: string | null
+  effective_from?: string | null
+  source?: string | null
+  source_url?: string | null
+  input_per_1m?: number | null
+  cached_input_per_1m?: number | null
+  output_per_1m?: number | null
 }
 
 export interface ModelRow extends Totals {
@@ -230,6 +236,9 @@ export interface UsageCost {
   unpriced_models: string[]
   by_agent: Record<string, AgentCostSummary>
   note: string
+  fx_usd_to_cny?: number | null
+  synced_at?: string | null
+  long_context_requests?: number | null
 }
 
 export interface OverviewSession extends Totals {
@@ -357,6 +366,12 @@ export interface Freshness {
   realtime_pending?: number
   history_pending?: number
   received_waiting_ack?: number
+  error_class?: string | null
+  local_transport_status?: string | null
+  local_transport_age_seconds?: number | null
+  scan_backlog?: boolean
+  last_ok_at?: string | null
+  consecutive_errors?: number | null
   checked_at: string
 }
 
@@ -521,4 +536,235 @@ export interface SessionJumpTarget {
   device_id: string
   day?: string
   title?: string
+  session_kind?: string
+}
+
+export type BudgetCurrency = 'USD' | 'CNY'
+export type BudgetAccountingMode = 'equivalent_api' | 'actual_billing'
+export type BudgetAlertLevel = 'warn' | 'critical' | 'exceeded'
+export type BudgetLimitStatus = 'unset' | 'ok' | 'warn' | 'critical' | 'exceeded'
+export type AgentBillingMode = 'api' | 'subscription'
+
+export interface AgentBudgetSetting {
+  billing_mode: AgentBillingMode
+  monthly_fee_usd: number
+  daily_cap_usd: number | null
+  monthly_cap_usd: number | null
+}
+
+export interface BudgetConfig {
+  schema_version: number
+  currency_display: BudgetCurrency
+  accounting_mode: BudgetAccountingMode
+  daily_budget_usd: number | null
+  weekly_budget_usd: number | null
+  monthly_budget_usd: number | null
+  alert_thresholds: {
+    warn: number
+    critical: number
+  }
+  auto_sync_daily: boolean
+  agent_settings: Record<string, AgentBudgetSetting>
+}
+
+export interface BudgetTodaySummary {
+  date: string
+  equivalent_api_usd: number
+  actual_billing_usd: number
+  cache_savings_usd: number
+  without_cache_usd: number
+  priced_tokens: number
+  unpriced_tokens: number
+  coverage_ratio: number | null
+  unpriced_models: string[]
+  budget_usd: number | null
+  utilized_usd: number
+  utilization_ratio: number | null
+  remaining_usd: number | null
+  status: BudgetLimitStatus
+  projected_eod_usd: number | null
+}
+
+export interface BudgetWeekSummary {
+  start: string
+  end: string
+  equivalent_api_usd: number
+  actual_billing_usd: number
+  cache_savings_usd: number
+  priced_tokens: number
+  unpriced_tokens: number
+  budget_usd: number | null
+  utilized_usd: number
+  utilization_ratio: number | null
+  remaining_usd: number | null
+  status: BudgetLimitStatus
+}
+
+export interface BudgetMonthSummary {
+  start: string
+  end: string
+  days_elapsed: number
+  days_in_month: number
+  equivalent_api_usd: number
+  actual_billing_usd: number
+  subscription_fees_usd: number
+  api_only_usd: number
+  cache_savings_usd: number
+  priced_tokens: number
+  unpriced_tokens: number
+  coverage_ratio: number | null
+  budget_usd: number | null
+  utilized_usd: number
+  utilization_ratio: number | null
+  remaining_usd: number | null
+  status: BudgetLimitStatus
+  daily_avg_usd: number
+  projected_eom_usd: number | null
+  days_until_exhausted: number | null
+}
+
+export interface BudgetAgentSummary {
+  billing_mode: AgentBillingMode
+  monthly_fee_usd: number
+  daily_cap_usd: number | null
+  monthly_cap_usd: number | null
+  today_api_usd: number
+  month_api_usd: number
+  today_actual_usd: number
+  month_actual_usd: number
+  month_cache_savings_usd: number
+  today_tokens: number
+  month_tokens: number
+  subscription_roi: number | null
+  daily_status: BudgetLimitStatus
+  monthly_status: BudgetLimitStatus
+}
+
+export interface PricingRate {
+  input_per_1m: number
+  cached_input_per_1m: number
+  cache_write_per_1m: number
+  output_per_1m: number
+  long_context_threshold?: number | null
+  long_context_input_per_1m?: number | null
+  long_context_output_per_1m?: number | null
+  effective_from?: string | null
+  source?: string | null
+  source_url?: string | null
+  canonical_id?: string | null
+  tier?: string | null
+  locked?: boolean
+}
+
+export interface BudgetTodayModelRow {
+  agent: Agent
+  model: string
+  requests: number
+  total_tokens: number
+  fresh_input_tokens: number
+  cached_input_tokens: number
+  cache_creation_tokens: number
+  output_tokens: number
+  priced: boolean
+  estimated_spend_usd: number | null
+  cache_savings_usd: number | null
+  long_context_requests: number
+  rate: PricingRate | null
+}
+
+export interface BudgetDailySeriesItem {
+  date: string
+  equivalent_api_usd: number
+  actual_billing_usd: number
+  cache_savings_usd: number
+  total_tokens: number
+  top_model: string | null
+  top_agent: string | null
+}
+
+export interface BudgetAlert {
+  level: BudgetAlertLevel
+  scope: string
+  title: string
+  detail: string
+}
+
+export interface BudgetStatus {
+  day: string
+  tz: string
+  fx_usd_to_cny: number
+  pricing_synced_at: string | null
+  config: BudgetConfig
+  today: BudgetTodaySummary
+  week: BudgetWeekSummary
+  month: BudgetMonthSummary
+  by_agent: Record<string, BudgetAgentSummary>
+  today_models: BudgetTodayModelRow[]
+  daily_series: BudgetDailySeriesItem[]
+  alerts: BudgetAlert[]
+}
+
+export interface PricingModelEntry extends PricingRate {
+  model: string
+  synced_at?: string | null
+  matched_via?: string | null
+  in_db?: boolean
+}
+
+export interface PricingHistorySnapshot {
+  effective_from: string
+  synced_at?: string | null
+  source?: string | null
+  models: Record<string, PricingRate>
+}
+
+export interface PricingCatalog {
+  schema_version: number
+  currency: string
+  fx_usd_to_cny: number
+  fx_synced_at?: string | null
+  synced_at: string | null
+  sources: string[]
+  note: string
+  models: PricingModelEntry[]
+  prefixes: Record<string, unknown>[]
+  unpriced_db_models: string[]
+  history: PricingHistorySnapshot[]
+}
+
+export interface PricingSyncUpdatedItem {
+  model?: string
+  old?: Partial<PricingRate>
+  new?: Partial<PricingRate>
+  source?: string | null
+  [key: string]: unknown
+}
+
+export interface PricingSyncResult {
+  status: 'ok' | 'partial' | 'error' | string
+  synced_at: string | null
+  effective_from: string | null
+  sources_used: string[]
+  source_errors: Record<string, string>
+  fx_usd_to_cny: number
+  fx_synced_at?: string | null
+  added: string[]
+  updated: PricingSyncUpdatedItem[]
+  unchanged_count: number
+  locked_skipped: string[]
+  unmatched: string[]
+  total_priced_models: number
+}
+
+export interface ManualRatePayload {
+  input_per_1m: number
+  cached_input_per_1m: number
+  cache_write_per_1m: number
+  output_per_1m: number
+  long_context_threshold?: number | null
+  long_context_input_per_1m?: number | null
+  long_context_output_per_1m?: number | null
+  tier?: string
+  locked: boolean
+  effective_from?: string
 }

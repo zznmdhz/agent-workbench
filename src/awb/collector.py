@@ -52,6 +52,11 @@ CREATE TABLE IF NOT EXISTS content_backfills(
 CREATE TABLE IF NOT EXISTS blocked_sessions(
   source_id TEXT NOT NULL,native_session_id TEXT NOT NULL,blocked_at TEXT NOT NULL,
   PRIMARY KEY(source_id,native_session_id));
+CREATE TABLE IF NOT EXISTS acked_fact_heads(
+  source_id TEXT NOT NULL,native_session_id TEXT NOT NULL,fact_kind TEXT NOT NULL,
+  native_fact_id TEXT NOT NULL,event_id TEXT NOT NULL,
+  PRIMARY KEY(source_id,native_session_id,fact_kind,native_fact_id));
+CREATE INDEX IF NOT EXISTS ix_acked_fact_heads_event_id ON acked_fact_heads(event_id);
 """
 HERMES_MESSAGE_FIELDS = {"id", "session_id", "role", "content", "timestamp", "tool_calls", "tool_call_id",
                          "tool_name", "finish_reason", "reasoning", "reasoning_content", "model",
@@ -291,7 +296,10 @@ class Outbox:
 
     def has_event(self, event_id_value: str) -> bool:
         with closing(self.connect()) as db:
-            return db.execute("SELECT 1 FROM outbox WHERE event_id=?", (event_id_value,)).fetchone() is not None
+            return (
+                db.execute("SELECT 1 FROM outbox WHERE event_id=?", (event_id_value,)).fetchone() is not None
+                or db.execute("SELECT 1 FROM acked_fact_heads WHERE event_id=?", (event_id_value,)).fetchone() is not None
+            )
 
     def mark_once(self, key: str) -> None:
         with self._write_tx() as db:
@@ -363,6 +371,12 @@ class Outbox:
                         DO UPDATE SET revision_seq=excluded.revision_seq,
                         semantic_hash=excluded.semantic_hash,event_id=excluded.event_id""",
                                (*key, revision_seq, self._semantic_hash(fact), fact["event_id"]))
+            elif c.get("fact_kind") in {"session.observed", "usage.observed", "native.observed"}:
+                db.execute("""INSERT INTO acked_fact_heads VALUES(?,?,?,?,?)
+                    ON CONFLICT(source_id,native_session_id,fact_kind,native_fact_id)
+                    DO UPDATE SET event_id=excluded.event_id""",
+                           (c["source_instance_id"], c["native_session_id"],
+                            c["fact_kind"], c["native_fact_id"], fact["event_id"]))
         if rows:
             db.executemany(
                 "UPDATE outbox SET event_json='{}',observation_json='{}' WHERE seq=?",
@@ -419,7 +433,8 @@ class Outbox:
                     if fact is None:
                         continue
                 for wire_fact in transport_facts(fact):
-                    if db.execute("SELECT 1 FROM outbox WHERE event_id=?", (wire_fact["event_id"],)).fetchone():
+                    if (db.execute("SELECT 1 FROM outbox WHERE event_id=?", (wire_fact["event_id"],)).fetchone()
+                            or db.execute("SELECT 1 FROM acked_fact_heads WHERE event_id=?", (wire_fact["event_id"],)).fetchone()):
                         continue
                     observation = {"observed_at": _now(), "adapter_version": CAPTURE_VERSION,
                                    "source_locator": {"kind": "source_cursor", "value": sha256([source_id, locator])}}
@@ -668,11 +683,26 @@ class Outbox:
     def pending(self, limit: int = 100, byte_budget: int | None = None,
                 prefer_realtime: bool = False) -> list[dict]:
         with closing(self.connect()) as db:
-            sql=("SELECT * FROM outbox WHERE state='pending' AND receipt_id IS NULL ORDER BY traffic_class,seq LIMIT ?"
-                 if prefer_realtime else "SELECT * FROM outbox WHERE state='pending' ORDER BY seq LIMIT ?")
-            cursor = db.execute(sql, (limit,))
+            if prefer_realtime:
+                cursor = db.execute(
+                    "SELECT * FROM outbox WHERE state='pending' AND receipt_id IS NULL ORDER BY traffic_class,seq LIMIT ?",
+                    (limit,),
+                )
+            else:
+                # Fill lowest-seq unsent gaps first without re-sending already-received rows.
+                # Fall back to FIFO replay of receipted-but-unacked rows only when no unsent rows
+                # remain (self-healing if the server DB lost deliveries above durable_ack).
+                cursor = db.execute(
+                    "SELECT * FROM outbox WHERE state='pending' AND receipt_id IS NULL ORDER BY seq LIMIT ?",
+                    (limit,),
+                ).fetchall()
+                if not cursor:
+                    cursor = db.execute(
+                        "SELECT * FROM outbox WHERE state='pending' ORDER BY seq LIMIT ?",
+                        (limit,),
+                    )
             if byte_budget is None:
-                return [dict(row) for row in cursor.fetchall()]
+                return [dict(row) for row in (cursor if isinstance(cursor, list) else cursor.fetchall())]
             pending = []
             used_bytes = 0
             for row in cursor:
@@ -713,6 +743,55 @@ class Outbox:
                 db.execute("UPDATE outbox SET state='acked',reason=NULL WHERE state='pending' AND receipt_id IS NOT NULL AND seq<=?", (durable_ack,))
                 acked_seqs.update(promoted)
             self._compact_acked(db, seqs=acked_seqs)
+
+    def prune_acked(self, *, keep_recent: int = 2000, vacuum: bool = False) -> dict:
+        """Delete old acknowledged outbox rows while NEVER touching pending or quarantined rows.
+
+        Always preserves at least `keep_recent` (minimum 1) newest acked rows so
+        `last_acknowledged_sequence` stays valid. Runs WAL checkpoint + VACUUM when
+        requested to reclaim disk space safely under transport/write locks.
+        """
+        keep = max(1, int(keep_recent))
+        deleted = 0
+        vacuumed = False
+        with _OUTBOX_TRANSPORT_LOCK:
+            with self._write_tx() as db:
+                self._compact_acked(db)
+                row = db.execute("SELECT MAX(seq) FROM outbox WHERE state='acked'").fetchone()
+                max_acked = int(row[0]) if row and row[0] is not None else None
+                if max_acked is not None:
+                    cutoff = max_acked - keep
+                    if cutoff > 0:
+                        deleted = db.execute(
+                            "DELETE FROM outbox WHERE state='acked' AND seq<=?",
+                            (cutoff,),
+                        ).rowcount
+            if vacuum:
+                with self._write_lock, closing(self.connect()) as db:
+                    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    db.execute("VACUUM")
+                    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    vacuumed = True
+        return {"deleted": deleted, "vacuumed": vacuumed}
+
+    def maybe_prune_and_vacuum(self, *, keep_recent: int = 2000, prune_threshold: int = 500,
+                               vacuum_min_bytes: int = 32 * 1024 * 1024) -> dict:
+        """Auto-prune old acked rows and VACUUM only when no pending rows remain."""
+        with closing(self.connect()) as db:
+            pending_count = db.execute("SELECT COUNT(*) FROM outbox WHERE state='pending'").fetchone()[0]
+            if pending_count > 0:
+                return {"deleted": 0, "vacuumed": False, "skipped": "pending_rows"}
+            acked_count = db.execute("SELECT COUNT(*) FROM outbox WHERE state='acked'").fetchone()[0]
+            freelist = db.execute("PRAGMA freelist_count").fetchone()[0]
+        try:
+            size_bytes = self.path.stat().st_size
+        except OSError:
+            size_bytes = 0
+        need_prune = acked_count > (max(1, int(keep_recent)) + max(1, int(prune_threshold)))
+        need_vacuum = need_prune or (size_bytes >= vacuum_min_bytes and freelist > 0)
+        if not need_prune and not need_vacuum:
+            return {"deleted": 0, "vacuumed": False}
+        return self.prune_acked(keep_recent=keep_recent, vacuum=need_vacuum)
 
 
 def _codex_text(item: dict) -> tuple[str | None, str | None]:
@@ -1250,6 +1329,34 @@ def _antigravity_first_created_at(file: Path) -> str | None:
     return None
 
 
+def _antigravity_has_swarm_marker(file: Path) -> bool:
+    try:
+        with file.open("rb") as stream:
+            for _ in range(16):
+                line = stream.readline()
+                if not line or not line.endswith(b"\n"):
+                    break
+                try:
+                    rec = json.loads(line)
+                except (UnicodeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                rec_type = rec.get("type")
+                if rec_type in {"USER_INPUT", "SYSTEM_MESSAGE"}:
+                    content = rec.get("content")
+                    if isinstance(content, str) and (
+                        "<swarm_worker>" in content
+                        or "You have just started. Your assignment (recorded on the board as #" in content
+                    ):
+                        return True
+                    if rec_type == "USER_INPUT":
+                        return False
+    except OSError:
+        return False
+    return False
+
+
 def _antigravity_file_tool_events(tool_calls: Any, cwd: str | None) -> list[tuple[str, str, str]]:
     if not isinstance(tool_calls, list):
         return []
@@ -1297,7 +1404,8 @@ def _antigravity_file_tool_events(tool_calls: Any, cwd: str | None) -> list[tupl
 
 def scan_antigravity(source: dict, outbox: Outbox, device_id: str, *,
                      backfill_scope: dict | None = None, after_locator: str | None = None,
-                     max_units: int | None = None, progress: dict | None = None) -> int:
+                     max_units: int | None = None, progress: dict | None = None,
+                     only_files: list[Path] | None = None) -> int:
     from .session_identity import identity
 
     root = Path(source["root"]).expanduser().resolve()
@@ -1308,7 +1416,10 @@ def scan_antigravity(source: dict, outbox: Outbox, device_id: str, *,
     backfill = backfill_scope is not None
     summaries = _antigravity_summaries(root)
     brain_dir = root / "brain"
-    all_files = sorted(brain_dir.glob("*/.system_generated/logs/transcript_full.jsonl"), key=str) if brain_dir.is_dir() else []
+    if only_files is not None:
+        all_files = sorted(only_files, key=str)
+    else:
+        all_files = sorted(brain_dir.glob("*/.system_generated/logs/transcript_full.jsonl"), key=str) if brain_dir.is_dir() else []
     files = [f for f in all_files if f.is_file() and (after_locator is None or str(f) > after_locator)]
     if progress is not None:
         progress["has_more"] = max_units is not None and len(files) > max_units
@@ -1339,7 +1450,8 @@ def scan_antigravity(source: dict, outbox: Outbox, device_id: str, *,
         parent_session_id = raw_parent.strip() if isinstance(raw_parent, str) and raw_parent.strip() else None
         raw_depth = summary.get("nesting_depth")
         nesting_depth = int(raw_depth) if isinstance(raw_depth, int) and not isinstance(raw_depth, bool) else 0
-        session_source = "subagent" if (parent_session_id or nesting_depth > 0) else "desktop"
+        is_subagent = bool(parent_session_id or nesting_depth > 0 or _antigravity_has_swarm_marker(file))
+        session_source = "subagent" if is_subagent else "desktop"
 
         parsed_lines: list[tuple[int, int, dict | None, bytes]] = []
         with file.open("rb") as stream:
@@ -1535,6 +1647,34 @@ def scan_antigravity(source: dict, outbox: Outbox, device_id: str, *,
                                  "reason": "Structured file tool call in Antigravity transcript"},
                             ))
 
+                elif rec_type == "CHECKPOINT":
+                    if not backfill:
+                        raw_inp = rec.get("input_tokens")
+                        raw_out = rec.get("output_tokens")
+                        raw_cache = rec.get("cache_read_tokens")
+                        inp = raw_inp if type(raw_inp) is int and raw_inp >= 0 else 0
+                        out = raw_out if type(raw_out) is int and raw_out >= 0 else 0
+                        cache_read = raw_cache if type(raw_cache) is int and raw_cache >= 0 else 0
+                        if inp > 0 or out > 0 or cache_read > 0:
+                            usage_payload = {
+                                "usage_key": "antigravity_checkpoint",
+                                "quantity_semantics": "incremental",
+                                "coverage_scope": "request",
+                                "model": rec.get("model") or "unknown",
+                                "provider": "google",
+                                "source_time": at,
+                                "input_tokens": inp,
+                                "cached_input_tokens": cache_read,
+                                "cache_creation_tokens": 0,
+                                "output_tokens": out,
+                                "total_tokens": inp + cache_read + out,
+                                "api_call_count": 1,
+                            }
+                            facts.append(make_event(
+                                sid, conv_id, "usage.observed", f"step:{step_index}", "1",
+                                before, at, usage_payload, device_id, source.get("environment_id"),
+                            ))
+
                 elif rec_type in {"SYSTEM_MESSAGE", "ERROR_MESSAGE"} and policy == "full_content":
                     content_val = rec.get("content")
                     lean_content = content_val[:4000] if isinstance(content_val, str) else None
@@ -1646,6 +1786,78 @@ def process_content_backfill(config: dict, outbox: Outbox, max_units: int = 4) -
     return {"queued": queued, "units_processed": processed, "errors": errors}
 
 
+def backfill_antigravity_checkpoint_usage_once(source: dict, outbox: Outbox,
+                                               device_id: str) -> int:
+    """One-time idempotent capture of Antigravity CHECKPOINT compaction token usage.
+
+    Never rewinds live cursors and never re-emits messages or session metadata.
+    """
+    sid = source["id"]
+    marker = f"antigravity_checkpoint_usage_v1:{sid}"
+    if outbox.has_marker(marker) or source.get("content_policy") == "excluded":
+        return 0
+    root = Path(source["root"]).expanduser().resolve()
+    brain_dir = root / "brain"
+    if not brain_dir.is_dir():
+        outbox.mark_once(marker)
+        return 0
+    added = 0
+    for file in sorted(brain_dir.glob("*/.system_generated/logs/transcript_full.jsonl"), key=str):
+        if not file.is_file():
+            continue
+        conv_id = file.parents[2].name
+        if not conv_id or outbox.is_blocked(sid, conv_id):
+            continue
+        facts: list[dict] = []
+        with file.open("rb") as stream:
+            while True:
+                before = stream.tell()
+                line = stream.readline()
+                if not line or not line.endswith(b"\n"):
+                    break
+                if b"CHECKPOINT" not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except (UnicodeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(rec, dict) or rec.get("type") != "CHECKPOINT" or rec.get("status") == "RUNNING":
+                    continue
+                raw_inp = rec.get("input_tokens")
+                raw_out = rec.get("output_tokens")
+                raw_cache = rec.get("cache_read_tokens")
+                inp = raw_inp if type(raw_inp) is int and raw_inp >= 0 else 0
+                out = raw_out if type(raw_out) is int and raw_out >= 0 else 0
+                cache_read = raw_cache if type(raw_cache) is int and raw_cache >= 0 else 0
+                if not (inp > 0 or out > 0 or cache_read > 0):
+                    continue
+                at = iso_utc(rec.get("created_at"))
+                raw_step = rec.get("step_index")
+                step_index = raw_step if type(raw_step) is int and raw_step >= 0 else before
+                usage_payload = {
+                    "usage_key": "antigravity_checkpoint",
+                    "quantity_semantics": "incremental",
+                    "coverage_scope": "request",
+                    "model": rec.get("model") or "unknown",
+                    "provider": "google",
+                    "source_time": at,
+                    "input_tokens": inp,
+                    "cached_input_tokens": cache_read,
+                    "cache_creation_tokens": 0,
+                    "output_tokens": out,
+                    "total_tokens": inp + cache_read + out,
+                    "api_call_count": 1,
+                }
+                facts.append(make_event(
+                    sid, conv_id, "usage.observed", f"step:{step_index}", "1",
+                    before, at, usage_payload, device_id, source.get("environment_id"),
+                ))
+        if facts:
+            added += outbox.append(sid, str(file), 0, "", conv_id, facts, advance_cursor=False)
+    outbox.mark_once(marker)
+    return added
+
+
 def backfill_codex_cached_input_history_once(source: dict, outbox: Outbox,
                                              device_id: str) -> int:
     """Recover new counter/file fact types from old logs; never rewind live cursors.
@@ -1678,7 +1890,7 @@ def _send_pending_locked(config: dict, outbox: Outbox, *, prefer_realtime: bool 
     for row in pending:
         body["entries"].append({"seq": row["seq"], "observation": json.loads(row["observation_json"]),
                                 "event": json.loads(row["event_json"])})
-    with httpx.Client(base_url=config["server"], timeout=120, verify=config.get("verify_tls", True)) as client:
+    with httpx.Client(base_url=config["server"], timeout=httpx.Timeout(120.0, connect=5.0), verify=config.get("verify_tls", True)) as client:
         response = client.post("/v1/ingest/batches", headers={"Authorization": "Bearer " + config["token"]}, json=body)
         response.raise_for_status()
         result = response.json()
@@ -1708,6 +1920,7 @@ def run_cycle(config: dict, outbox: Outbox) -> dict:
             if source["agent"] == "hermes" and config.get("_transport_in_worker"):
                 added += scan_hermes(source,outbox,config["collector_id"],max_units=12)
             elif source["agent"] == "antigravity":
+                added += backfill_antigravity_checkpoint_usage_once(source, outbox, config["collector_id"])
                 added += scan_antigravity(source, outbox, config["collector_id"])
             elif source["agent"] == "codex":
                 added += scan_codex(source, outbox, config["collector_id"])
@@ -1728,28 +1941,36 @@ def run_cycle(config: dict, outbox: Outbox) -> dict:
             sent["server_epoch"] = batch["server_epoch"]
         if batch["sent"] == 0:
             break
-    with httpx.Client(base_url=config["server"], timeout=15, verify=config.get("verify_tls", True)) as client:
-        headers = {"Authorization": "Bearer " + config["token"]}
-        heartbeat = client.post("/v1/collectors/heartbeat", headers=headers,
-                                json={"last_scan": _now(), "pending_count": outbox.count_pending(),
-                                      "last_error": ",".join(errors.values()) or None,
-                                      "sources": {s["id"]: {"last_scan": _now(), "last_error": errors.get(s["id"])} for s in config.get("sources", [])}})
-        heartbeat.raise_for_status()
-        jobs_response = client.get("/v1/collectors/jobs", headers=headers)
-        jobs_response.raise_for_status()
-        maps = {m["root_id"]: m for m in config.get("root_maps", [])}
-        for job in jobs_response.json()["items"]:
-            mapping = maps.get(job["root_id"])
-            if not mapping or mapping.get("map_version") != job["map_version"]:
-                result = {"status": "unmapped", "reason": "local_map_missing_or_version_mismatch", "checked_at": _now()}
-            else:
-                result = check_local(Path(mapping["native_root"]), job["relative_path"], job["operation"])
-            delivered = client.post(f"/v1/collectors/jobs/{job['id']}/result", headers=headers, json=result)
-            delivered.raise_for_status()
-        if config.get("sample_resources"):
-            sampled = client.post("/v1/collectors/process-samples", headers=headers, json=sample_local())
-            sampled.raise_for_status()
+    heartbeat_error: str | None = None
+    try:
+        with httpx.Client(base_url=config["server"], timeout=httpx.Timeout(15.0, connect=5.0), verify=config.get("verify_tls", True)) as client:
+            headers = {"Authorization": "Bearer " + config["token"]}
+            heartbeat = client.post("/v1/collectors/heartbeat", headers=headers,
+                                    json={"last_scan": _now(), "pending_count": outbox.count_pending(),
+                                          "last_error": ",".join(errors.values()) or None,
+                                          "sources": {s["id"]: {"last_scan": _now(), "last_error": errors.get(s["id"])} for s in config.get("sources", [])}})
+            heartbeat.raise_for_status()
+            jobs_response = client.get("/v1/collectors/jobs", headers=headers)
+            jobs_response.raise_for_status()
+            maps = {m["root_id"]: m for m in config.get("root_maps", [])}
+            for job in jobs_response.json()["items"]:
+                mapping = maps.get(job["root_id"])
+                if not mapping or mapping.get("map_version") != job["map_version"]:
+                    result = {"status": "unmapped", "reason": "local_map_missing_or_version_mismatch", "checked_at": _now()}
+                else:
+                    result = check_local(Path(mapping["native_root"]), job["relative_path"], job["operation"])
+                delivered = client.post(f"/v1/collectors/jobs/{job['id']}/result", headers=headers, json=result)
+                delivered.raise_for_status()
+            if config.get("sample_resources"):
+                sampled = client.post("/v1/collectors/process-samples", headers=headers, json=sample_local())
+                sampled.raise_for_status()
+    except httpx.HTTPError as exc:
+        if not config.get("_transport_in_worker"):
+            raise
+        heartbeat_error = type(exc).__name__
     result={"added": added, "errors": errors, "backfill": backfill, **sent}
+    if heartbeat_error:
+        result["heartbeat_error"] = heartbeat_error
     if config.get("_transport_in_worker"):
         with closing(outbox.connect()) as receipts:
             result["coverage"] = {row[0].split(':')[1]:json.loads(row[1]) for row in receipts.execute("select key,value from meta where key like 'hermes_rotation:%:coverage'")}

@@ -5,6 +5,7 @@ import {
   getAgentMeta,
   type Agent,
   type ArchiveStatus,
+  type BudgetAlertLevel,
   type DashboardTab,
   type Freshness,
   type ProjectionMeta,
@@ -50,6 +51,7 @@ export interface TopBarProps {
   syncMessage: string
   modelCount?: number
   sessionCount?: number
+  budgetAlertLevel?: BudgetAlertLevel | null
   reconnecting?: boolean
   isSyncing?: boolean
   theme: ThemeMode
@@ -59,6 +61,7 @@ export interface TopBarProps {
 const TABS: { id: DashboardTab; label: string }[] = [
   { id: 'overview', label: '总览分析' },
   { id: 'models', label: '模型洞察' },
+  { id: 'budget', label: '预算与定价' },
   { id: 'sessions', label: '会话浏览器' },
 ]
 
@@ -101,6 +104,7 @@ export function TopBar({
   syncMessage,
   modelCount,
   sessionCount,
+  budgetAlertLevel = null,
   reconnecting = false,
   isSyncing = false,
   theme,
@@ -134,7 +138,7 @@ export function TopBar({
               ? '底库已同步'
               : '连接状态待核验'
 
-  const showGlobalFilters = activeTab !== 'sessions'
+  const showGlobalFilters = activeTab !== 'sessions' && activeTab !== 'budget'
 
   return (
     <header className="awbTopbar">
@@ -175,6 +179,19 @@ export function TopBar({
                 onClick={() => onTabChange(tab.id)}
               >
                 <span>{tab.label}</span>
+                {tab.id === 'budget' && budgetAlertLevel && (
+                  <span
+                    className={`awbTabAlertDot is-${budgetAlertLevel}`}
+                    title={
+                      budgetAlertLevel === 'exceeded'
+                        ? '预算已超限'
+                        : budgetAlertLevel === 'critical'
+                          ? '预算接近上限'
+                          : '预算达到预警阈值'
+                    }
+                    aria-label="预算提醒"
+                  />
+                )}
                 {count !== null && <em className="awbTabBadge">{fmt(count)}</em>}
               </button>
             )
@@ -222,6 +239,23 @@ export function TopBar({
                         实时待传 {fmt(freshness.realtime_pending)} · 历史待传{' '}
                         {fmt(freshness.history_pending || 0)} · 待确认{' '}
                         {fmt(freshness.received_waiting_ack || 0)}
+                      </dd>
+                    </div>
+                  )}
+                  {(freshness?.error_class || freshness?.status === 'transport_stale_or_error') && (
+                    <div>
+                      <dt>通道诊断</dt>
+                      <dd className="tnum">
+                        {freshness.error_class
+                          ? `异常（${freshness.error_class}${
+                              freshness.consecutive_errors && freshness.consecutive_errors > 1
+                                ? ` · 连续 ${freshness.consecutive_errors} 次`
+                                : ''
+                            }）`
+                          : '采集心跳超时'}
+                        {freshness.local_transport_age_seconds != null
+                          ? ` · 状态于 ${Math.round(freshness.local_transport_age_seconds)}s 前更新`
+                          : ''}
                       </dd>
                     </div>
                   )}

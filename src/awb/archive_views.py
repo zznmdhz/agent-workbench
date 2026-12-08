@@ -144,6 +144,22 @@ def _request_count_unknown(row):
     return (row['agent']=='hermes' and row.get('api_call_count') is None) or row.get('precision')=='counter_interval'
 
 
+def _is_antigravity_subagent(agent: str | None, session_kind: str | None, session_source: str | None) -> bool:
+    return agent == 'antigravity' and (session_kind == 'internal' or session_source == 'subagent')
+
+
+def _is_long_context_hit(rate: dict, prompt_tokens: int | None) -> bool:
+    threshold = rate.get('long_context_threshold')
+    return (
+        prompt_tokens is not None
+        and isinstance(threshold, int)
+        and threshold > 0
+        and prompt_tokens > threshold
+        and 'long_context_input_per_1m' in rate
+        and 'long_context_output_per_1m' in rate
+    )
+
+
 def usage(db: Database, day: str, through: str, tz: str, *, agent: str | None = None,
           model: str | None = None, heatmap_view: str = 'year', device_id: str | None = None) -> dict:
     if agent not in (*AGENTS, None):
@@ -151,7 +167,7 @@ def usage(db: Database, day: str, through: str, tz: str, *, agent: str | None = 
     first, last, start, end, zone = _range(day, through, tz)
     heat_keys, heat_grain = _heatmap_keys(first, last, heatmap_view)
     grain = 'day' if (last-first).days < 31 else 'week' if (last-first).days < 180 else 'month'
-    from .pricing import estimate_row_raw, load_pricing, lookup, pricing_signature
+    from .pricing import estimate_row_raw, load_pricing, lookup_at, pricing_signature
     from .query_model import archive_watermark, catalog_watermark
     from .raw_archive import corrections_signature, usage_range
     ctx, pre_sig = _usage_cache_context(db)
@@ -191,6 +207,17 @@ def usage(db: Database, day: str, through: str, tz: str, *, agent: str | None = 
         hermes_partial = 0
         unknown_requests=defaultdict(int)
         unattributed_heat=0
+        pricing = load_pricing(db)
+        rate_cache: dict[tuple[str, str], dict | None] = {}
+        priced_tokens = 0
+        unpriced_tokens = 0
+        spend_sum = 0.0
+        without_cache_sum = 0.0
+        savings_sum = 0.0
+        long_context_requests = 0
+        unpriced_models = set()
+        agent_cost = {name: {'priced_tokens': 0, 'unpriced_tokens': 0, 'spend': 0.0, 'savings': 0.0}
+                      for name in AGENTS}
         for row in all_usage:
             name = row['agent']
             if name not in AGENTS:
@@ -218,6 +245,39 @@ def usage(db: Database, day: str, through: str, tz: str, *, agent: str | None = 
                     continue
                 _add(summary, values)
                 _add(models[(name, model_name)], values)
+                local_dt = at.astimezone(zone)
+                local_date = local_dt.date()
+                day_str = local_date.isoformat()
+                rate_key = (model_name, day_str)
+                if rate_key not in rate_cache:
+                    rate_cache[rate_key] = lookup_at(pricing, model_name, day_str)
+                rate = rate_cache[rate_key]
+                tok = values['total_tokens']
+                if rate is not None:
+                    is_req = name != 'hermes' and row.get('precision') != 'counter_interval'
+                    prompt_tokens = values['input_tokens'] if is_req else None
+                    sp, wc, sv = estimate_row_raw(
+                        rate,
+                        values['fresh_input_tokens'],
+                        values['cached_input_tokens'],
+                        values['cache_creation_tokens'],
+                        values['output_tokens'],
+                        request_prompt_tokens=prompt_tokens,
+                    )
+                    if is_req and _is_long_context_hit(rate, prompt_tokens):
+                        long_context_requests += 1
+                    priced_tokens += tok
+                    spend_sum += sp
+                    without_cache_sum += wc
+                    savings_sum += sv
+                    agent_cost[name]['priced_tokens'] += tok
+                    agent_cost[name]['spend'] += sp
+                    agent_cost[name]['savings'] += sv
+                else:
+                    unpriced_tokens += tok
+                    if tok > 0:
+                        unpriced_models.add(model_name)
+                    agent_cost[name]['unpriced_tokens'] += tok
                 key = _session_key(row)
                 meta = identities.get(key, {})
                 skind = meta.get('session_kind')
@@ -246,19 +306,17 @@ def usage(db: Database, day: str, through: str, tz: str, *, agent: str | None = 
                 session.update(agent=name, device_id=row['device_id'])
                 session['last_request'] = max(session['last_request'], at.isoformat())
                 if _bucket_attributed(row, zone, grain):
-                    local = at.astimezone(zone).date()
-                    period = (local.isoformat() if grain == 'day' else
-                              local.replace(day=1).isoformat() if grain == 'month' else
-                              (local.toordinal() - local.weekday()))
+                    period = (day_str if grain == 'day' else
+                              local_date.replace(day=1).isoformat() if grain == 'month' else
+                              (local_date.toordinal() - local_date.weekday()))
                     if grain == 'week':
                         period = date.fromordinal(period).isoformat()
                     _add(trend[period], values)
                     trend[period]['request_count_unknown_rows']=trend[period].get('request_count_unknown_rows',0)+count_unknown
                 if _bucket_attributed(row, zone, heat_grain):
-                    local = at.astimezone(zone).date()
-                    heat_key = (f'{local.isoformat()}T{at.astimezone(zone).hour:02d}'
-                                if heat_grain == 'hour' else local.replace(day=1).isoformat()
-                                if heat_grain == 'month' else local.isoformat())
+                    heat_key = (f'{day_str}T{local_dt.hour:02d}'
+                                if heat_grain == 'hour' else local_date.replace(day=1).isoformat()
+                                if heat_grain == 'month' else day_str)
                     _add(heatmap[heat_key], values)
                     heatmap[heat_key]['request_count_unknown_rows']=heatmap[heat_key].get('request_count_unknown_rows',0)+count_unknown
                 else:unattributed_heat+=values['total_tokens']
@@ -324,41 +382,12 @@ def usage(db: Database, day: str, through: str, tz: str, *, agent: str | None = 
                 'low_cache_session_count': len(low_cache_all),
             },
         }
-        pricing = load_pricing(db)
-        priced_tokens = 0
-        unpriced_tokens = 0
-        spend_sum = 0.0
-        without_cache_sum = 0.0
-        savings_sum = 0.0
-        unpriced_models = set()
-        agent_cost = {name: {'priced_tokens': 0, 'unpriced_tokens': 0, 'spend': 0.0, 'savings': 0.0}
-                      for name in AGENTS}
-        for (name, model_name), val in models.items():
-            tok = val['total_tokens']
-            rate = lookup(pricing, model_name)
-            if rate is not None:
-                sp, wc, sv = estimate_row_raw(
-                    rate,
-                    val['fresh_input_tokens'],
-                    val['cached_input_tokens'],
-                    val['cache_creation_tokens'],
-                    val['output_tokens'],
-                )
-                priced_tokens += tok
-                spend_sum += sp
-                without_cache_sum += wc
-                savings_sum += sv
-                agent_cost[name]['priced_tokens'] += tok
-                agent_cost[name]['spend'] += sp
-                agent_cost[name]['savings'] += sv
-            else:
-                unpriced_tokens += tok
-                if tok > 0:
-                    unpriced_models.add(model_name)
-                agent_cost[name]['unpriced_tokens'] += tok
         total_cost_tokens = priced_tokens + unpriced_tokens
         cost = {
             'currency': pricing['currency'],
+            'fx_usd_to_cny': pricing.get('fx_usd_to_cny', 7.25),
+            'synced_at': pricing.get('synced_at'),
+            'long_context_requests': long_context_requests,
             'priced_tokens': priced_tokens,
             'unpriced_tokens': unpriced_tokens,
             'coverage_ratio': (priced_tokens / total_cost_tokens) if total_cost_tokens else None,
@@ -380,6 +409,10 @@ def usage(db: Database, day: str, through: str, tz: str, *, agent: str | None = 
         summary['cache_hit_rate'] = (summary['cached_input_tokens'] / summary['input_tokens']
                                       if summary['input_tokens'] else None)
         summary['request_count_unknown_rows']=sum(v for name,v in unknown_requests.items() if agent in (None,name))
+        visible_sessions = [
+            row for row in result_sessions
+            if not _is_antigravity_subagent(row.get('agent'), row.get('session_kind'), row.get('session_source'))
+        ]
         result = {'status': 'ready', 'summary': summary, 'sources': source_meta,
                 'projection': (global_sources or {}).get('_projection'),
                 'diagnostics': (global_sources or {}).get('_diagnostics'),
@@ -388,7 +421,7 @@ def usage(db: Database, day: str, through: str, tz: str, *, agent: str | None = 
                 'cost': cost,
                 'models': [{'agent': name, 'model': model_name, **value} for (name, model_name), value in
                            sorted(models.items(), key=lambda item: -item[1]['total_tokens'])],
-                'sessions': result_sessions[:100], 'session_count': len(result_sessions),
+                'sessions': visible_sessions[:100], 'session_count': len(result_sessions),
                 'session_counts': sc,
                 'trend': [{'period': key, **trend[key]} for key in _trend_dates(first, last, grain)],
                 'trend_granularity': grain, 'heatmap': [{'period': key, **heatmap[key]} for key in heat_keys],
@@ -416,7 +449,7 @@ def model_report(db: Database, day: str, through: str, tz: str, *, agent: str | 
         raise ValueError('Invalid agent')
     first, last, start, end, zone = _range(day, through, tz)
     grain = 'day' if (last-first).days < 45 else 'week' if (last-first).days < 180 else 'month'
-    from .pricing import estimate_row, load_pricing, lookup, pricing_signature
+    from .pricing import estimate_row_raw, load_pricing, lookup_at, pricing_signature
     from .query_model import archive_watermark
     from .raw_archive import corrections_signature, usage_range
     ctx, pre_sig = _usage_cache_context(db)
@@ -442,6 +475,9 @@ def model_report(db: Database, day: str, through: str, tz: str, *, agent: str | 
         series = defaultdict(_empty)
         hours = defaultdict(_empty)
         points = []
+        pricing = load_pricing(db)
+        rate_cache: dict[tuple[str, str], dict | None] = {}
+        model_costs: dict[tuple[str, str], dict] = {}
         candidates, _ = usage_range(db, start, end, device_id=device_id, agent=agent)
         for row in candidates:
             name = row['agent']
@@ -458,7 +494,35 @@ def model_report(db: Database, day: str, through: str, tz: str, *, agent: str | 
                 models[key]['request_count_unknown_rows']=models[key].get('request_count_unknown_rows',0)+int(_request_count_unknown(row))
                 local = at.astimezone(zone)
                 day_key = local.date()
-                period = (day_key.isoformat() if grain == 'day' else
+                day_str = day_key.isoformat()
+                rate_key = (model_name, day_str)
+                if rate_key not in rate_cache:
+                    rate_cache[rate_key] = lookup_at(pricing, model_name, day_str)
+                rate = rate_cache[rate_key]
+                if rate is not None:
+                    is_req = name != 'hermes' and row.get('precision') != 'counter_interval'
+                    prompt_tokens = values['input_tokens'] if is_req else None
+                    sp, _, sv = estimate_row_raw(
+                        rate,
+                        values['fresh_input_tokens'],
+                        values['cached_input_tokens'],
+                        values['cache_creation_tokens'],
+                        values['output_tokens'],
+                        request_prompt_tokens=prompt_tokens,
+                    )
+                    mc = model_costs.get(key)
+                    if mc is None:
+                        mc = {'spend': 0.0, 'savings': 0.0, 'long_context_requests': 0,
+                              'last_day': '', 'last_rate': None}
+                        model_costs[key] = mc
+                    mc['spend'] += sp
+                    mc['savings'] += sv
+                    if is_req and _is_long_context_hit(rate, prompt_tokens):
+                        mc['long_context_requests'] += 1
+                    if day_str >= mc['last_day']:
+                        mc['last_day'] = day_str
+                        mc['last_rate'] = rate
+                period = (day_str if grain == 'day' else
                           day_key.replace(day=1).isoformat() if grain == 'month' else
                           date.fromordinal(day_key.toordinal()-day_key.weekday()).isoformat())
                 if _bucket_attributed(row,zone,grain):_add(series[(period, name, model_name)], values)
@@ -475,23 +539,23 @@ def model_report(db: Database, day: str, through: str, tz: str, *, agent: str | 
         points.sort(key=lambda item: item['at'])
         if len(points) > 400:
             points = [points[i*(len(points)-1)//399] for i in range(400)]
-        pricing = load_pricing(db)
         report_models = []
         for (name, model_name), value in sorted(models.items(), key=lambda item: -item[1]['total_tokens']):
-            rate = lookup(pricing, model_name)
-            if rate is not None:
-                est = estimate_row(
-                    rate,
-                    value['fresh_input_tokens'],
-                    value['cached_input_tokens'],
-                    value['cache_creation_tokens'],
-                    value['output_tokens'],
-                )
+            mc = model_costs.get((name, model_name))
+            ref_rate = mc['last_rate'] if mc and mc['last_rate'] is not None else None
+            if ref_rate is not None:
                 model_cost = {
-                    'estimated_spend_usd': est['estimated_spend_usd'],
-                    'cache_savings_usd': est['cache_savings_usd'],
+                    'estimated_spend_usd': round(mc['spend'], 4),
+                    'cache_savings_usd': round(mc['savings'], 4),
                     'priced': True,
-                    'tier': rate.get('tier'),
+                    'tier': ref_rate.get('tier'),
+                    'effective_from': ref_rate.get('effective_from'),
+                    'source': ref_rate.get('source'),
+                    'source_url': ref_rate.get('source_url'),
+                    'input_per_1m': ref_rate.get('input_per_1m'),
+                    'cached_input_per_1m': ref_rate.get('cached_input_per_1m'),
+                    'output_per_1m': ref_rate.get('output_per_1m'),
+                    'long_context_requests': mc['long_context_requests'],
                 }
             else:
                 model_cost = {
@@ -499,6 +563,13 @@ def model_report(db: Database, day: str, through: str, tz: str, *, agent: str | 
                     'cache_savings_usd': None,
                     'priced': False,
                     'tier': None,
+                    'effective_from': None,
+                    'source': None,
+                    'source_url': None,
+                    'input_per_1m': None,
+                    'cached_input_per_1m': None,
+                    'output_per_1m': None,
+                    'long_context_requests': 0,
                 }
             report_models.append({
                 'agent': name, 'model': model_name, **value,
@@ -807,7 +878,8 @@ def _browser_uncached(db: Database, day: str, through: str, tz: str, *, agent: s
             sort: str = 'recent', min_text: int = 0, min_duration: int = 0,
             has_files: bool = False, limit: int = 300,
             source_id: str | None = None, profile: str | None = None, _base=False,
-            _session_keys=None, _reader=None, _windows=None, _offset=0, session_scope='all') -> dict:
+            _session_keys=None, _reader=None, _windows=None, _offset=0, session_scope='all',
+            exclude_antigravity_subagents: bool = False) -> dict:
     sort_keys = {'recent', 'oldest', 'text_desc', 'text_asc', 'duration_desc',
                  'duration_asc', 'storage_desc', 'storage_asc', 'messages_desc',
                  'messages_asc', 'files_desc'}
@@ -828,7 +900,7 @@ def _browser_uncached(db: Database, day: str, through: str, tz: str, *, agent: s
             str(db.path.resolve()), catalog_watermark(db),
             day, through, tz, agent, needle, device_id, search_in, sort,
             min_text, min_duration, has_files, limit, _offset,
-            source_id, profile, session_scope,
+            source_id, profile, session_scope, exclude_antigravity_subagents,
         )
         with _BROWSER_SEARCH_LOCK:
             cached = _BROWSER_SEARCH_CACHE.get(search_cache_key)
@@ -897,6 +969,8 @@ def _browser_uncached(db: Database, day: str, through: str, tz: str, *, agent: s
         row['_sources'] = item.get('sources', [])
     sessions = [row for row in sessions if (session_scope == 'all' or
                 (row['session_kind'] == 'internal' if session_scope == 'internal' else row['session_kind'] != 'internal'))
+                and (not exclude_antigravity_subagents or not _is_antigravity_subagent(
+                    row.get('agent'), row.get('session_kind'), row.get('session_source')))
                 and (not needle or row.get('match'))
                 and (not source_id or row.get('source_id') == source_id)
                 and (profile is None or row.get('profile') == profile)
@@ -1009,11 +1083,13 @@ def browser(db: Database, day: str, through: str, tz: str, *, agent: str | None 
             sort: str = 'recent', min_text: int = 0, min_duration: int = 0,
             has_files: bool = False, limit: int = 300,
             source_id: str | None = None, profile: str | None = None, offset: int = 0,
-            session_scope: str = 'conversation') -> dict:
+            session_scope: str = 'conversation',
+            exclude_antigravity_subagents: bool = False) -> dict:
     from .query_browser import browser as query_browser
     result = query_browser(db, day, through, tz, agent=agent, query=query,
         device_id=device_id, search_in=search_in, sort=sort, min_text=min_text,
         min_duration=min_duration, has_files=has_files, limit=limit, offset=offset,
-        source_id=source_id, profile=profile, session_scope=session_scope)
+        source_id=source_id, profile=profile, session_scope=session_scope,
+        exclude_antigravity_subagents=exclude_antigravity_subagents)
     _add_session_metadata(db, result.get('sessions', []))
     return result

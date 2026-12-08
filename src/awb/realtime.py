@@ -62,13 +62,14 @@ def _scan_antigravity_realtime(source,outbox,device):
     with closing(outbox.connect()) as c:
         cursors={r['locator']:(r['offset'],r['fingerprint'])
                  for r in c.execute('SELECT locator,offset,fingerprint FROM cursors WHERE source_id=?',(sid,))}
-    needs_scan=any(
-        loc not in cursors
+    changed_files=[
+        Path(loc)
+        for loc,(dev,ino,size,_mtime) in current_stats.items()
+        if loc not in cursors
         or cursors[loc][1]!=f'{dev}:{ino}'
         or cursors[loc][0]!=size
-        for loc,(dev,ino,size,_mtime) in current_stats.items()
-    )
-    queued=scan_antigravity(source,outbox,device) if needs_scan else 0
+    ]
+    queued=scan_antigravity(source,outbox,device,only_files=changed_files) if changed_files else 0
     if len(_AG_SEEN_STAT)>=_AG_SEEN_MAX and cache_key not in _AG_SEEN_STAT:
         _AG_SEEN_STAT.pop(next(iter(_AG_SEEN_STAT)),None)
     _AG_SEEN_STAT[cache_key]=current_stats
@@ -136,20 +137,65 @@ def queue_state(outbox):
             'history_pending':sum(n for lane,received,n in rows if not received and (lane or 100)>20),
             'received_waiting_ack':sum(n for _,received,n in rows if received)}
 
+_UNREACHABLE_ERRORS = frozenset({'ConnectError', 'ConnectTimeout', 'RemoteProtocolError'})
+
+def _sleep_seconds(record, consecutive_errors):
+    if record.get('status') == 'ok':
+        if record.get('realtime_pending'):
+            return 0.3
+        if record.get('history_pending') or record.get('received_waiting_ack'):
+            return 0.5
+        return 3.0
+    exp = min(max(int(consecutive_errors) - 1, 0), 4)
+    if record.get('error_class') in _UNREACHABLE_ERRORS:
+        # Cap at 25s so reconnect stays within freshness.py's 30s boot_grace window.
+        return float(min(25, 3 * (2 ** exp)))
+    return float(min(15, 3 * (2 ** min(exp, 3))))
+
 def run(config,outbox,runtime,guard,blocked):
-    counter=0;total=0;last_native=None
+    counter=0;total=0;last_native=None;last_ok_at=None;consecutive_errors=0
     while True:
         start=time.time();record={'started_at':iso_utc(start),'status':'ok','collector_device_id':config['collector_id']}
+        scans=[];sent_cycle=0
         try:
-            guard();scans=[]
+            guard()
             for source in config['sources']:
                 if blocked(source['root']):raise RuntimeError('Retired source forbidden')
                 result=scan(source,outbox,config['collector_id']);scans.append({'source_id':source['id'],**result})
                 if result.get('native_message_at'):last_native=max(last_native or '',result['native_message_at'])
-            counter+=1
-            sent=send_pending(config,outbox,prefer_realtime=counter%5!=0);total+=sent['sent']
-            record.update(scans=scans,scan_backlog=any(s.get('scan_backlog',False) for s in scans),sent=sent['sent'],sent_total=total,native_message_at=last_native,**queue_state(outbox))
-        except Exception as exc:record.update(status='error',error_class=type(exc).__name__)
+            record.update(scans=scans,scan_backlog=any(s.get('scan_backlog',False) for s in scans),native_message_at=last_native)
+            q=queue_state(outbox)
+            # Bounded catch-up burst: drain up to 4 batches / 10s per cycle while keeping status fresh.
+            burst_deadline=time.monotonic()+10.0
+            for _ in range(4):
+                if not (q['realtime_pending'] or q['history_pending'] or q['received_waiting_ack']):
+                    break
+                counter+=1
+                prefer_rt=(q['realtime_pending']>0) and (counter%5!=0)
+                batch=send_pending(config,outbox,prefer_realtime=prefer_rt)
+                sent_cycle+=batch['sent'];total+=batch['sent']
+                q=queue_state(outbox)
+                if batch['sent']==0 or time.monotonic()>=burst_deadline:
+                    break
+            consecutive_errors=0
+            last_ok_at=iso_utc(time.time())
+            record.update(sent=sent_cycle,sent_total=total,last_ok_at=last_ok_at,consecutive_errors=0,**q)
+        except Exception as exc:
+            consecutive_errors+=1
+            record.update(status='error',error_class=type(exc).__name__,sent=sent_cycle,sent_total=total,
+                          last_ok_at=last_ok_at,consecutive_errors=consecutive_errors)
+            if scans:
+                record.setdefault('scans',scans)
+                record.setdefault('scan_backlog',any(s.get('scan_backlog',False) for s in scans))
+            if last_native:
+                record.setdefault('native_message_at',last_native)
+            try:
+                record.update(queue_state(outbox))
+            except Exception:
+                pass
+        sleep_sec=_sleep_seconds(record,consecutive_errors)
+        if record.get('status')=='error':
+            record['next_retry_seconds']=sleep_sec
         record['finished_at']=iso_utc(time.time());record['seconds']=round(time.time()-start,3)
         target=Path(runtime)/'logs/realtime-status.json';tmp=target.with_suffix('.json.tmp');tmp.write_text(json.dumps(record,ensure_ascii=False,indent=2)+'\n');tmp.replace(target)
-        time.sleep(1 if record.get('realtime_pending') else 3)
+        time.sleep(sleep_sec)

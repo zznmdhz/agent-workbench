@@ -37,7 +37,8 @@ def _schema(c):
 
 def browser(db, day, through, tz, *, agent=None, query='', device_id=None,
             search_in='all', sort='recent', min_text=0, min_duration=0,
-            has_files=False, limit=300, source_id=None, profile=None, offset=0, session_scope='conversation'):
+            has_files=False, limit=300, source_id=None, profile=None, offset=0,
+            session_scope='conversation', exclude_antigravity_subagents=False):
     from .archive_views import AGENTS, _browser_uncached
     from .session_identity import scope_sql
     scope_condition = scope_sql(session_scope)
@@ -53,12 +54,16 @@ def browser(db, day, through, tz, *, agent=None, query='', device_id=None,
             and not has_files and not source_id and profile is None):
         from .session_catalog import catalog
         return catalog(db).query(day, through, tz, device_id, agent=agent,
-                                 query=query, limit=limit, offset=offset, session_scope=session_scope)
+                                 query=query, limit=limit, offset=offset,
+                                 session_scope=session_scope,
+                                 exclude_antigravity_subagents=exclude_antigravity_subagents)
     if needle and search_in != 'title':
         return _browser_uncached(db, day, through, tz, agent=agent, query=query,
             device_id=device_id, search_in=search_in, sort=sort, min_text=min_text,
             min_duration=min_duration, has_files=has_files, limit=limit,
-            source_id=source_id, profile=profile, _offset=offset, session_scope=session_scope)
+            source_id=source_id, profile=profile, _offset=offset,
+            session_scope=session_scope,
+            exclude_antigravity_subagents=exclude_antigravity_subagents)
     range_key = json.dumps(('identity-v1',day,through,tz,agent,device_id), ensure_ascii=False)
     with model(db) as projection:
         c = projection.conn
@@ -86,6 +91,12 @@ def browser(db, day, through, tz, *, agent=None, query='', device_id=None,
             c.execute('DELETE FROM browser_rows WHERE range_key=?',(key,))
             c.execute('DELETE FROM browser_ranges WHERE range_key=?',(key,))
         where, params = ['range_key=?','text_chars>=?','agent_ms>=?',scope_condition], [range_key,min_text,min_duration*60000]
+        if exclude_antigravity_subagents:
+            where.append(
+                "NOT (agent='antigravity' AND ("
+                "coalesce(json_extract(payload_json,'$.session_kind'),'unknown')='internal' OR "
+                "coalesce(json_extract(payload_json,'$.session_source'),'')='subagent'))"
+            )
         if source_id:
             where.append('source_id=?')
             params.append(source_id)

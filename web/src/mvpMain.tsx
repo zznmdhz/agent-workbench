@@ -7,12 +7,14 @@ import {
   DEFAULT_TZ,
   applyTheme,
   dayOf,
+  del,
   get,
   initialDashboardRange,
   initialTheme,
   isAbortError,
   periodBounds,
   post,
+  put,
   saveDashboardRange,
   shiftDay,
   today,
@@ -22,6 +24,7 @@ import {
 import { swrCache } from './cache'
 
 applyTheme(initialTheme())
+import { BudgetPricingSection } from './components/BudgetPricingSection'
 import { ModelIntelligenceSection } from './components/ModelIntelligenceSection'
 import { OverviewSection } from './components/OverviewSection'
 import { SessionExplorerSection } from './components/SessionExplorerSection'
@@ -31,11 +34,17 @@ import {
   type Activity,
   type Agent,
   type ArchiveStatus,
+  type BudgetAlertLevel,
+  type BudgetConfig,
+  type BudgetStatus,
   type DashboardTab,
   type Freshness,
   type HeatView,
+  type ManualRatePayload,
   type ModelReportData,
   type Overview,
+  type PricingCatalog,
+  type PricingSyncResult,
   type ProjectionMeta,
   type ReportModel,
   type SessionCounts,
@@ -104,6 +113,18 @@ function App() {
 
   const [sessionBadgeCount, setSessionBadgeCount] = useState<number | undefined>(undefined)
   const [sessionJump, setSessionJump] = useState<SessionJumpTarget | null>(null)
+
+  // Budget & Pricing state
+  const [budgetStatus, setBudgetStatus] = useState<BudgetStatus | null>(null)
+  const [budgetLoading, setBudgetLoading] = useState(false)
+  const [pricingCatalog, setPricingCatalog] = useState<PricingCatalog | null>(null)
+  const [pricingLoading, setPricingLoading] = useState(false)
+  const [pricingSyncing, setPricingSyncing] = useState(false)
+  const [savingBudgetConfig, setSavingBudgetConfig] = useState(false)
+  const [savingManualRate, setSavingManualRate] = useState(false)
+  const [pricingSyncResult, setPricingSyncResult] = useState<PricingSyncResult | null>(null)
+  const [budgetActionMsg, setBudgetActionMsg] = useState('')
+  const [budgetActionErr, setBudgetActionErr] = useState('')
 
   const projectionRevRef = useRef('')
 
@@ -416,6 +437,99 @@ function App() {
     }
   }, [csrf, start, end, heatView, agent, deviceId, tick, invalidRange, activeTab, heatMetric, runtimeExpanded])
 
+  // Budget status fetch (used by TopBar alert badge, Overview strip, and Budget tab)
+  useEffect(() => {
+    if (!csrf) return
+    const params = new URLSearchParams({
+      day: today(),
+      tz: DEFAULT_TZ,
+    })
+    if (deviceId) params.set('device_id', deviceId)
+
+    const url = `/v1/mvp/budget?${params}`
+    const cacheVersion = String(tick)
+    const cached = swrCache.get<BudgetStatus>(url)
+    if (cached) {
+      setBudgetStatus(cached.data)
+      if (swrCache.isFresh(cached, cacheVersion, 30_000)) {
+        setBudgetLoading(false)
+        return
+      }
+    }
+
+    let cancelled = false
+    const controller = new AbortController()
+    setBudgetLoading(true)
+    get<BudgetStatus>(url, controller.signal)
+      .then(res => {
+        if (!cancelled) {
+          swrCache.set(url, res, cacheVersion)
+          setBudgetStatus(res)
+        }
+      })
+      .catch(e => {
+        if (!cancelled && !isAbortError(e, controller.signal) && activeTab === 'budget') {
+          setBudgetActionErr(`预算核算读取失败：${String(e)}`)
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setBudgetLoading(false)
+      })
+
+    return () => {
+      cancelled = true
+      controller.abort()
+    }
+  }, [csrf, deviceId, tick, activeTab])
+
+  // Pricing catalog fetch (loaded when Budget & Pricing tab is open)
+  useEffect(() => {
+    if (!csrf || activeTab !== 'budget') return
+    const url = '/v1/mvp/pricing'
+    const cacheVersion = String(tick)
+    const cached = swrCache.get<PricingCatalog>(url)
+    if (cached) {
+      setPricingCatalog(cached.data)
+      if (swrCache.isFresh(cached, cacheVersion, 30_000)) {
+        setPricingLoading(false)
+        return
+      }
+    }
+
+    let cancelled = false
+    const controller = new AbortController()
+    setPricingLoading(true)
+    get<PricingCatalog>(url, controller.signal)
+      .then(res => {
+        if (!cancelled) {
+          swrCache.set(url, res, cacheVersion)
+          setPricingCatalog(res)
+        }
+      })
+      .catch(e => {
+        if (!cancelled && !isAbortError(e, controller.signal)) {
+          setBudgetActionErr(`定价目录读取失败：${String(e)}`)
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setPricingLoading(false)
+      })
+
+    return () => {
+      cancelled = true
+      controller.abort()
+    }
+  }, [csrf, activeTab, tick])
+
+  const budgetAlertLevel = useMemo<BudgetAlertLevel | null>(() => {
+    const alerts = budgetStatus?.alerts
+    if (!alerts || alerts.length === 0) return null
+    if (alerts.some(a => a.level === 'exceeded')) return 'exceeded'
+    if (alerts.some(a => a.level === 'critical')) return 'critical'
+    if (alerts.some(a => a.level === 'warn')) return 'warn'
+    return null
+  }, [budgetStatus?.alerts])
+
   // Handlers
   function chooseRange(days: number) {
     setPreviousRange(null)
@@ -569,6 +683,88 @@ function App() {
     }
   }
 
+  async function handleSaveBudgetConfig(patch: Partial<BudgetConfig>) {
+    setSavingBudgetConfig(true)
+    setBudgetActionErr('')
+    setBudgetActionMsg('')
+    try {
+      const updated = await put<BudgetConfig>('/v1/mvp/budget/config', patch, csrf)
+      setBudgetStatus(prev => (prev ? { ...prev, config: updated } : prev))
+      setBudgetActionMsg('预算配置已保存并立即生效。')
+      swrCache.clear()
+      setTick(v => v + 1)
+    } catch (e) {
+      setBudgetActionErr(`保存预算配置失败：${String(e)}`)
+    } finally {
+      setSavingBudgetConfig(false)
+    }
+  }
+
+  async function handleSyncPricing() {
+    setPricingSyncing(true)
+    setBudgetActionErr('')
+    setBudgetActionMsg('')
+    try {
+      const res = await post<PricingSyncResult>(
+        `/v1/mvp/pricing/sync?tz=${encodeURIComponent(DEFAULT_TZ)}`,
+        undefined,
+        csrf,
+      )
+      setPricingSyncResult(res)
+      swrCache.clear()
+      setTick(v => v + 1)
+    } catch (e) {
+      setBudgetActionErr(`同步官网定价失败：${String(e)}`)
+    } finally {
+      setPricingSyncing(false)
+    }
+  }
+
+  async function handleSaveManualRate(modelName: string, payload: ManualRatePayload) {
+    setSavingManualRate(true)
+    setBudgetActionErr('')
+    setBudgetActionMsg('')
+    try {
+      const res = await put<{ catalog?: PricingCatalog }>(
+        `/v1/mvp/pricing/models/${encodeURIComponent(modelName)}`,
+        payload,
+        csrf,
+      )
+      if (res?.catalog) {
+        setPricingCatalog(res.catalog)
+      }
+      setBudgetActionMsg(`已保存「${modelName}」的单价设置并触发全站费用重算。`)
+      swrCache.clear()
+      setTick(v => v + 1)
+    } catch (e) {
+      setBudgetActionErr(`保存模型单价失败：${String(e)}`)
+    } finally {
+      setSavingManualRate(false)
+    }
+  }
+
+  async function handleDeleteManualRate(modelName: string) {
+    setSavingManualRate(true)
+    setBudgetActionErr('')
+    setBudgetActionMsg('')
+    try {
+      const res = await del<{ catalog?: PricingCatalog }>(
+        `/v1/mvp/pricing/models/${encodeURIComponent(modelName)}`,
+        csrf,
+      )
+      if (res?.catalog) {
+        setPricingCatalog(res.catalog)
+      }
+      setBudgetActionMsg(`已删除「${modelName}」的自定义单价并触发全站费用重算。`)
+      swrCache.clear()
+      setTick(v => v + 1)
+    } catch (e) {
+      setBudgetActionErr(`删除模型单价失败：${String(e)}`)
+    } finally {
+      setSavingManualRate(false)
+    }
+  }
+
   if (stopped) {
     return (
       <main className="awbCentered">
@@ -601,7 +797,7 @@ function App() {
     )
   }
 
-  const isSyncing = loading || activityLoading || refreshing
+  const isSyncing = loading || activityLoading || refreshing || budgetLoading || pricingLoading || pricingSyncing
 
   return (
     <div className="awbApp">
@@ -664,6 +860,7 @@ function App() {
         syncMessage={syncMessage}
         modelCount={report?.models.length}
         sessionCount={sessionBadgeCount}
+        budgetAlertLevel={budgetAlertLevel}
         reconnecting={reconnecting}
         isSyncing={isSyncing}
         theme={theme}
@@ -671,7 +868,7 @@ function App() {
       />
 
       <main className="awbMain">
-        {invalidRange && activeTab !== 'sessions' && (
+        {invalidRange && activeTab !== 'sessions' && activeTab !== 'budget' && (
           <div className="awbCallout is-err" role="alert">
             开始日期不能晚于结束日期。
           </div>
@@ -718,6 +915,8 @@ function App() {
             onInspectDaySessions={handleInspectDaySessions}
             onJumpToSession={handleJumpToSession}
             onJumpToTab={setActiveTab}
+            budgetStatus={budgetStatus}
+            onOpenBudget={() => setActiveTab('budget')}
           />
         )}
 
@@ -728,6 +927,33 @@ function App() {
             activeModel={model}
             onSelectModel={handleSelectModel}
             onClearModel={() => setModel('')}
+          />
+        )}
+
+        {activeTab === 'budget' && (
+          <BudgetPricingSection
+            budget={budgetStatus}
+            pricing={pricingCatalog}
+            loading={budgetLoading}
+            pricingLoading={pricingLoading}
+            syncing={pricingSyncing}
+            savingConfig={savingBudgetConfig}
+            savingRate={savingManualRate}
+            syncResult={pricingSyncResult}
+            actionMessage={budgetActionMsg}
+            actionError={budgetActionErr}
+            onClearActionFeedback={() => {
+              setBudgetActionMsg('')
+              setBudgetActionErr('')
+            }}
+            onSaveBudgetConfig={handleSaveBudgetConfig}
+            onSyncPricing={handleSyncPricing}
+            onSaveManualRate={handleSaveManualRate}
+            onDeleteManualRate={handleDeleteManualRate}
+            onRefresh={() => {
+              swrCache.clear()
+              setTick(v => v + 1)
+            }}
           />
         )}
 

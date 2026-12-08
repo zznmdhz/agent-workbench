@@ -214,16 +214,17 @@ class SessionCatalog:
                     self._registrations[spec]=max(stamp,self._registrations.get(spec,stamp))
             raise
 
-    def query(self, day, through, tz, device_id, *, agent, query, limit, offset, session_scope='conversation'):
+    def query(self, day, through, tz, device_id, *, agent, query, limit, offset,
+              session_scope='conversation', exclude_antigravity_subagents=False):
         from .archive_views import AGENTS
         from .session_identity import scope_sql, classifications
         scope_sql(session_scope)
         identities = classifications(self.db)
         spec = self.register(day,through,tz,device_id)
         with closing(_connect(self.path,True)) as c:
-            c.execute('CREATE TEMP TABLE identity_kind(device_id,agent,native_id,session_kind,PRIMARY KEY(device_id,agent,native_id))')
-            c.executemany('INSERT INTO identity_kind VALUES(?,?,?,?)',
-                          [(*key,value['session_kind']) for key,value in identities.items()])
+            c.execute('CREATE TEMP TABLE identity_kind(device_id,agent,native_id,session_kind,session_source,PRIMARY KEY(device_id,agent,native_id))')
+            c.executemany('INSERT INTO identity_kind VALUES(?,?,?,?,?)',
+                          [(*key,value['session_kind'],value.get('session_source')) for key,value in identities.items()])
             c.execute('BEGIN')
             s = c.execute('SELECT * FROM scopes WHERE spec=?',(spec,)).fetchone()
             if s is None:
@@ -236,8 +237,11 @@ class SessionCatalog:
             if s['state']!='ready':return {'projection':projection}
             where, params = ('scope=? AND agent=?',[s['id'],agent]) if agent else ('scope=?',[s['id']])
             kind = "coalesce((SELECT session_kind FROM identity_kind i WHERE i.device_id=rows.device_id AND i.agent=rows.agent AND i.native_id=rows.native_id),'unknown')"
+            source = "coalesce((SELECT session_source FROM identity_kind i WHERE i.device_id=rows.device_id AND i.agent=rows.agent AND i.native_id=rows.native_id),'')"
             where += ' AND ' + (f"{kind}='internal'" if session_scope == 'internal' else
                                 f"{kind}<>'internal'" if session_scope == 'conversation' else '1')
+            if exclude_antigravity_subagents:
+                where += f" AND NOT (rows.agent='antigravity' AND ({kind}='internal' OR {source}='subagent'))"
             counts = dict.fromkeys(AGENTS,0)
             for r in c.execute('SELECT agent,count(*) FROM rows WHERE '+where+' GROUP BY agent',params):
                 if r[0] in counts:counts[r[0]]=r[1]

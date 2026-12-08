@@ -11,7 +11,7 @@ import sys
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock, Thread
 from uuid import UUID
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response
@@ -240,7 +240,39 @@ def create_app(db_path: str | Path | None = None, *, desktop_mode: bool = False)
     app.state.background = Background(db)
     app.state.restart_callback = None
 
+    _pricing_sync_stop = Event()
+    _pricing_sync_thread: Thread | None = None
+
+    def _pricing_needs_sync() -> bool:
+        from . import budget, pricing
+        if not budget.load_budget_config(db).get('auto_sync_daily'):
+            return False
+        synced_at = pricing.load_pricing(db).get('synced_at')
+        if not isinstance(synced_at, str) or not synced_at:
+            return True
+        try:
+            dt = datetime.fromisoformat(synced_at.replace('Z', '+00:00'))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return (datetime.now(timezone.utc) - dt).total_seconds() >= 24 * 3600
+        except ValueError:
+            return True
+
+    def _pricing_sync_loop() -> None:
+        from . import pricing_sync
+        if _pricing_sync_stop.wait(15.0):
+            return
+        while not _pricing_sync_stop.is_set():
+            try:
+                if _pricing_needs_sync():
+                    pricing_sync.sync_official_pricing(db)
+            except Exception:
+                pass
+            if _pricing_sync_stop.wait(6 * 3600):
+                break
+
     def start_session_catalog():
+        nonlocal _pricing_sync_thread
         from .session_catalog import catalog, install
         from .raw_archive import initialize as initialize_raw_archive
         from datetime import datetime
@@ -257,8 +289,17 @@ def create_app(db_path: str | Path | None = None, *, desktop_mode: bool = False)
         from .activity_projection import projection as activity_projection
         if os.environ.get('AWB_ACTIVITY_READ_MODEL') != 'legacy':
             activity_projection(db).start()
+        _pricing_sync_stop.clear()
+        if _pricing_sync_thread is None or not _pricing_sync_thread.is_alive():
+            _pricing_sync_thread = Thread(
+                target=_pricing_sync_loop,
+                name='awb-pricing-sync',
+                daemon=True,
+            )
+            _pricing_sync_thread.start()
 
     def stop_session_catalog():
+        _pricing_sync_stop.set()
         from .session_catalog import catalog
         catalog(db).stop()
         from .usage_projection import projection as usage_projection
@@ -695,12 +736,71 @@ def create_app(db_path: str | Path | None = None, *, desktop_mode: bool = False)
         from .freshness import status
         return status(db,device_id)
 
+    @app.get('/v1/mvp/budget')
+    def mvp_budget(day: str, tz: str = 'Asia/Hong_Kong', device_id: str | None = None,
+                   _: str = Depends(require_owner)):
+        from . import budget
+        try:
+            query_archive()
+            return budget.budget_status(db, day, tz, device_id=device_id)
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.put('/v1/mvp/budget/config')
+    def mvp_budget_config(body: dict, _: None = Depends(require_owner_write)):
+        from . import budget
+        try:
+            return budget.save_budget_config(db, body)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get('/v1/mvp/pricing')
+    def mvp_pricing(_: str = Depends(require_owner)):
+        from . import pricing_sync
+        return pricing_sync.pricing_catalog(db)
+
+    @app.post('/v1/mvp/pricing/sync')
+    def mvp_pricing_sync(tz: str = 'Asia/Hong_Kong', _: None = Depends(require_owner_write)):
+        from . import pricing_sync
+        try:
+            return pricing_sync.sync_official_pricing(db, tz=tz)
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.put('/v1/mvp/pricing/models/{model_name:path}')
+    def mvp_pricing_upsert_model(model_name: str, body: dict,
+                                 _: None = Depends(require_owner_write)):
+        from . import pricing, pricing_sync
+        if not isinstance(body, dict):
+            raise HTTPException(422, 'Request body must be a JSON object')
+        try:
+            pricing.upsert_manual_rate(db, model_name, body, effective_from=body.get('effective_from'))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        catalog = pricing_sync.pricing_catalog(db)
+        cleaned = model_name.strip()
+        entry = next((m for m in catalog.get('models', []) if m.get('model') == cleaned), None)
+        return {'model': cleaned, 'entry': entry, 'catalog': catalog}
+
+    @app.delete('/v1/mvp/pricing/models/{model_name:path}')
+    def mvp_pricing_delete_model(model_name: str, _: None = Depends(require_owner_write)):
+        from . import pricing, pricing_sync
+        cleaned = model_name.strip()
+        if not cleaned:
+            raise HTTPException(422, 'Invalid model name')
+        try:
+            pricing.delete_manual_rate(db, cleaned)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {'deleted': cleaned, 'catalog': pricing_sync.pricing_catalog(db)}
+
     @app.get("/v1/mvp/activity/sessions")
     def mvp_activity_sessions(day: str, through: str | None = None,
                               tz: str = "Asia/Hong_Kong", agent: str | None = None,
                               q: str = "", device_id: str | None = None,
                               source_id: str | None = None, profile: str | None = None,
                               session_scope: str = 'conversation',
+                              exclude_antigravity_subagents: bool = True,
                               search_in: str = "all", sort: str = "recent",
                               min_text: int = Query(0, ge=0),
                               min_duration: int = Query(0, ge=0),
@@ -714,7 +814,8 @@ def create_app(db_path: str | Path | None = None, *, desktop_mode: bool = False)
                 query=q, device_id=device_id, search_in=search_in, sort=sort,
                 min_text=min_text, min_duration=min_duration,
                 has_files=has_files, limit=limit, offset=offset, source_id=source_id, profile=profile,
-                session_scope=session_scope)
+                session_scope=session_scope,
+                exclude_antigravity_subagents=exclude_antigravity_subagents)
             if result.get('projection', {}).get('state') == 'building':
                 return JSONResponse(result, status_code=202, headers={'Retry-After':'2'})
             return result

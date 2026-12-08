@@ -3566,10 +3566,728 @@ button.awbHeatCell:focus-visible {
   font-weight: 600;
 }
 
+/* ============================================================================
+   Budget & Pricing Workspace + Overview Strip + TopBar Alert Dot
+   ============================================================================ */
+.awbTabAlertDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.awbTabAlertDot.is-warn {
+  background: var(--warn-fg);
+  box-shadow: 0 0 0 2px var(--warn-bg);
+}
+
+.awbTabAlertDot.is-critical,
+.awbTabAlertDot.is-exceeded {
+  background: var(--err-fg);
+  box-shadow: 0 0 0 2px var(--err-bg);
+}
+
+.awbTag.is-neutral {
+  background: var(--bg-muted);
+  color: var(--ink-secondary);
+  border: 1px solid var(--border-subtle);
+}
+
+/* Overview Card · Sleek Budget Summary Strip */
+.awbOverviewBudgetStrip {
+  margin-top: 12px;
+  padding: 11px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.awbOverviewBudgetTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.awbOverviewBudgetLeft {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.awbOverviewBudgetTitle {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.awbOverviewBudgetCta {
+  font-size: 12px;
+}
+
+.awbOverviewBudgetProgress {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.awbOverviewBudgetNums {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.awbOverviewBudgetNums strong {
+  color: var(--ink-primary);
+  font-weight: 700;
+}
+
+.awbOverviewBudgetNums em {
+  font-style: normal;
+  color: var(--ink-muted);
+}
+
+.awbOverviewBudgetUnset {
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.awbOverviewBudgetUnset b {
+  color: var(--ink-primary);
+}
+
+.awbOverviewBudgetFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--ink-muted);
+  padding-top: 6px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+/* Shared Budget Progress Bars */
+.awbBudgetBarTrack {
+  width: 100%;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-muted);
+  overflow: hidden;
+}
+
+.awbBudgetBarFill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--brand-600);
+  transition: width 220ms ease;
+}
+
+.awbBudgetBarFill.is-ok {
+  background: linear-gradient(90deg, var(--brand-600), var(--tok-cache-read));
+}
+
+.awbBudgetBarFill.is-warn {
+  background: var(--warn-fg);
+}
+
+.awbBudgetBarFill.is-critical,
+.awbBudgetBarFill.is-exceeded {
+  background: var(--err-fg);
+}
+
+.awbBudgetBarFill.is-unset {
+  background: var(--ink-faint);
+}
+
+/* Budget Action Header */
+.awbBudgetActionBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.awbBudgetActionLeft {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.awbBudgetActionLeft h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ink-primary);
+}
+
+.awbBudgetActionControls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.awbCurrencyGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.awbFxBadge {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.awbBtnSecondary.is-active {
+  background: var(--brand-50);
+  border-color: var(--brand-100);
+  color: var(--brand-700);
+}
+
+/* Sync Result Banner */
+.awbSyncResultBanner {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.awbSyncResultHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.awbSyncResultTitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.awbSyncResultMeta {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  opacity: 0.92;
+}
+
+.awbSyncResultErrors {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 11.5px;
+}
+
+/* Budget Alert Stack */
+.awbBudgetAlertStack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.awbAlertContent {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+/* Budget Settings Collapsible Card & Forms */
+.awbBudgetSettingsCard {
+  border-color: var(--brand-100);
+}
+
+.awbBudgetForm {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.awbBudgetFormGrid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.awbField {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.awbField span {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.awbField input,
+.awbSettingsAgentTable input[type='number'] {
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  width: 100%;
+  outline: none;
+  transition: border-color 120ms ease;
+}
+
+.awbField input:focus,
+.awbSettingsAgentTable input[type='number']:focus,
+.awbCatalogSearch:focus {
+  border-color: var(--brand-600);
+}
+
+.awbField input:read-only {
+  background: var(--bg-muted);
+  color: var(--ink-muted);
+}
+
+.awbField input:disabled,
+.awbSettingsAgentTable input:disabled {
+  background: var(--bg-muted);
+  color: var(--ink-faint);
+  cursor: not-allowed;
+}
+
+.awbField small {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.awbCheckboxRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.awbCheckboxRow input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--brand-600);
+}
+
+.awbSettingsSubHead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.awbSettingsSubHead strong {
+  font-size: 13px;
+  color: var(--ink-primary);
+}
+
+.awbSettingsAgentTable input[type='number'] {
+  max-width: 120px;
+}
+
+.awbInlineInputWithHint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.awbInlineInputWithHint small {
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.awbFormActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* 3-Column Hero Budget Cards */
+.awbBudgetHeroGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.awbBudgetHeroValRow {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.awbBudgetAltCurrency {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.awbBudgetSavingsVal {
+  color: var(--ok-fg);
+}
+
+.awbBudgetProgressBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.awbBudgetProgressHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.awbBudgetProgressHead b {
+  color: var(--ink-primary);
+}
+
+.awbBudgetUnsetRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-top: 4px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-subtle);
+  border: 1px dashed var(--border-default);
+}
+
+.awbBudgetMetaGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--bg-muted);
+}
+
+.awbBudgetMetaGrid3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--bg-muted);
+}
+
+.awbBudgetMetaGrid small,
+.awbBudgetMetaGrid3 small {
+  display: block;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.awbBudgetMetaGrid b,
+.awbBudgetMetaGrid3 b {
+  display: block;
+  margin-top: 2px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.awbBudgetLineText {
+  font-size: 10.5px;
+  font-weight: 700;
+  fill: var(--warn-fg);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Per-Platform Cost & ROI Cards */
+.awbBudgetAgentGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.awbBudgetAgentCard {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-left: 4px solid var(--platform-color, var(--brand-600));
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.awbBudgetAgentTags {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.awbBudgetAgentMetrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.awbBudgetAgentMetrics small {
+  display: block;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.awbBudgetAgentMetrics strong {
+  display: block;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ink-primary);
+  margin-top: 1px;
+}
+
+.awbBudgetAgentMetrics span {
+  display: block;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.awbBudgetAgentSubNote {
+  padding: 5px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.awbBudgetAgentCaps {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.awbBudgetCapItem {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.awbBudgetCapHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.awbBudgetAgentFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--bg-muted);
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+/* Today Models Table & Pricing Catalog */
+.awbBudgetModelCell {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+
+.awbBudgetModelMeta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.awbBudgetBadgesInline {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.awbSourceCell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+}
+
+.awbSourceLink {
+  color: var(--brand-600);
+  text-decoration: none;
+  font-weight: 600;
+  font-size: 11.5px;
+}
+
+.awbSourceLink:hover {
+  color: var(--brand-700);
+  text-decoration: underline;
+}
+
+.awbCatalogToolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.awbCatalogSearch {
+  flex: 1;
+  min-width: 220px;
+  max-width: 380px;
+  height: 32px;
+  padding: 0 11px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.awbCatalogFilters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.awbCatalogModelCell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Inline Manual Rate Calibration Editor */
+.awbRateEditorPanel {
+  margin-bottom: 14px;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--brand-100);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.awbRateEditorHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.awbRateEditorHead strong {
+  display: block;
+  font-size: 13.5px;
+  color: var(--ink-primary);
+}
+
+.awbRateEditorGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+
+.awbFieldSpan2 {
+  grid-column: span 2;
+}
+
+/* Pricing History Snapshots */
+.awbHistoryList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.awbHistoryItem {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.awbHistoryItem summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  cursor: pointer;
+  font-size: 12.5px;
+}
+
 /* Responsive Breakpoints (Tablet, iPad & Mobile Polish) */
 @media (max-width: 1180px) {
   .awbKpiGrid,
-  .awbRuntimeKpiStrip {
+  .awbRuntimeKpiStrip,
+  .awbBudgetAgentGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .awbBudgetHeroGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .awbBudgetFormGrid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .awbRateEditorGrid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .awbGrid2Asym,
@@ -3681,6 +4399,21 @@ button.awbHeatCell:focus-visible {
     min-height: 54px;
     padding: 5px 6px;
   }
+  .awbBudgetHeroGrid,
+  .awbBudgetAgentGrid {
+    grid-template-columns: 1fr;
+  }
+  .awbBudgetFormGrid,
+  .awbRateEditorGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .awbBudgetActionBar {
+    align-items: flex-start;
+  }
+  .awbCatalogSearch {
+    max-width: 100%;
+    min-width: 100%;
+  }
 }
 
 @media (max-width: 480px) {
@@ -3719,5 +4452,24 @@ button.awbHeatCell:focus-visible {
   }
   .awbExportGroup button {
     flex: 1;
+  }
+  .awbBudgetFormGrid,
+  .awbRateEditorGrid,
+  .awbBudgetMetaGrid3 {
+    grid-template-columns: 1fr;
+  }
+  .awbFieldSpan2 {
+    grid-column: span 1;
+  }
+  .awbBudgetActionControls {
+    width: 100%;
+  }
+  .awbBudgetActionControls > button {
+    flex: 1;
+  }
+  .awbTab {
+    padding: 6px 5px;
+    font-size: 12px;
+    gap: 4px;
   }
 }
