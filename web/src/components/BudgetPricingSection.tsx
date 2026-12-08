@@ -20,17 +20,22 @@ import {
   type BudgetDailySeriesItem,
   type BudgetLimitStatus,
   type BudgetStatus,
+  type CostAnalytics,
   type ManualRatePayload,
   type PricingCatalog,
   type PricingModelEntry,
   type PricingRate,
   type PricingSyncResult,
+  type SessionJumpTarget,
 } from '../types'
+import { CostAnalyticsView } from './CostAnalyticsView'
 
 export interface BudgetPricingSectionProps {
   budget: BudgetStatus | null
+  costAnalytics: CostAnalytics | null
   pricing: PricingCatalog | null
   loading: boolean
+  costLoading: boolean
   pricingLoading: boolean
   syncing: boolean
   savingConfig: boolean
@@ -43,6 +48,7 @@ export interface BudgetPricingSectionProps {
   onSyncPricing: () => Promise<void>
   onSaveManualRate: (model: string, payload: ManualRatePayload) => Promise<void>
   onDeleteManualRate: (model: string) => Promise<void>
+  onJumpToSession: (target: SessionJumpTarget) => void
   onRefresh: () => void
 }
 
@@ -447,8 +453,10 @@ function buildConfigDraft(config: BudgetConfig): BudgetFormDraft {
 
 export function BudgetPricingSection({
   budget,
+  costAnalytics,
   pricing,
   loading,
+  costLoading,
   pricingLoading,
   syncing,
   savingConfig,
@@ -461,8 +469,10 @@ export function BudgetPricingSection({
   onSyncPricing,
   onSaveManualRate,
   onDeleteManualRate,
+  onJumpToSession,
   onRefresh,
 }: BudgetPricingSectionProps) {
+  const [subTab, setSubTab] = useState<'analytics' | 'budget' | 'pricing'>('analytics')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [dismissedSync, setDismissedSync] = useState(false)
   const [localCurrency, setLocalCurrency] = useState<BudgetCurrency | null>(null)
@@ -573,6 +583,7 @@ export function BudgetPricingSection({
     existingRate?: PricingRate | null,
     isNew = false,
   ) {
+    setSubTab('pricing')
     setRateEditorError('')
     setRateEditor({
       model: modelName,
@@ -606,6 +617,7 @@ export function BudgetPricingSection({
   async function handleSubmitRate(e: React.FormEvent) {
     e.preventDefault()
     if (!rateEditor) return
+    setSubTab('pricing')
     setRateEditorError('')
 
     const modelName = rateEditor.model.trim()
@@ -777,11 +789,17 @@ export function BudgetPricingSection({
   return (
     <div className="awbStack">
       {/* Action Header */}
-      <section className="awbBudgetActionBar" aria-label="预算与定价控制台">
+      <section className="awbBudgetActionBar" aria-label="成本与预算控制台">
         <div className="awbBudgetActionLeft">
-          <h2>预算与定价</h2>
+          <h2>成本分析与预算中心</h2>
           <span className="awbMutedText tnum">
-            {budget ? `${budget.day} · 时区 ${budget.tz}` : loading ? '正在读取实时预算核算…' : '等待预算数据'}
+            {costAnalytics
+              ? `分析区间 ${costAnalytics.range.start} — ${costAnalytics.range.end}（${costAnalytics.range.days} 天）`
+              : budget
+                ? `${budget.day} · 时区 ${budget.tz}`
+                : loading
+                  ? '正在读取成本与预算核算…'
+                  : '等待数据'}
             {budget?.pricing_synced_at
               ? ` · 定价更新于 ${formatRelative(budget.pricing_synced_at)}（${formatTimeShort(budget.pricing_synced_at)}）`
               : ' · 尚未同步官网定价'}
@@ -966,6 +984,46 @@ export function BudgetPricingSection({
           )}
         </section>
       )}
+
+      {/* Sub-navigation for the 3 FinOps workspaces */}
+      <nav className="awbSubTabs" role="tablist" aria-label="成本与预算视图切换">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === 'analytics'}
+          className={`awbSubTab${subTab === 'analytics' ? ' is-active' : ''}`}
+          onClick={() => setSubTab('analytics')}
+        >
+          <span>成本分析</span>
+          <small className="awbSubTabHint">跟随顶部时间段</small>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === 'budget'}
+          className={`awbSubTab${subTab === 'budget' ? ' is-active' : ''}`}
+          onClick={() => setSubTab('budget')}
+        >
+          <span>预算监控 &amp; 订阅回本</span>
+          {budget && budget.alerts.length > 0 && (
+            <span className="awbSubTabBadge is-warn tnum">{budget.alerts.length}</span>
+          )}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === 'pricing'}
+          className={`awbSubTab${subTab === 'pricing' ? ' is-active' : ''}`}
+          onClick={() => setSubTab('pricing')}
+        >
+          <span>定价目录 &amp; 校准</span>
+          {(pricing?.unpriced_db_models?.length || 0) > 0 && (
+            <span className="awbSubTabBadge is-info tnum">
+              {pricing?.unpriced_db_models.length} 未定价
+            </span>
+          )}
+        </button>
+      </nav>
 
       {/* Active Budget Alerts */}
       {budget && budget.alerts.length > 0 && (
@@ -1293,8 +1351,27 @@ export function BudgetPricingSection({
         </section>
       )}
 
-      {/* 3-Column Hero Budget Cards */}
-      <section className="awbBudgetHeroGrid" aria-label="核心预算与成本指标">
+      {/* Sub-tab 1: Period-Scoped FinOps Cost Analytics */}
+      {subTab === 'analytics' && (
+        <CostAnalyticsView
+          data={costAnalytics}
+          loading={costLoading}
+          currency={currency}
+          accountingMode={accountingMode}
+          fxRate={fxRate}
+          onJumpToSession={onJumpToSession}
+          onOpenPricingCatalog={filterUnpriced => {
+            setSubTab('pricing')
+            if (filterUnpriced) setOnlyUnpriced(true)
+          }}
+        />
+      )}
+
+      {/* Sub-tab 2: Real-time Budget Guardrails & Subscription ROI */}
+      {subTab === 'budget' && (
+        <>
+          {/* 3-Column Hero Budget Cards */}
+          <section className="awbBudgetHeroGrid" aria-label="核心预算与成本指标">
         {/* Card 1: Today Cost & Budget */}
         <article className="awbKpiCard awbKpiPrimary">
           <div className="awbKpiLabel">
@@ -1587,6 +1664,39 @@ export function BudgetPricingSection({
                     </div>
                   </div>
 
+                  {costAnalytics?.agents?.[id] && (
+                    <div className="awbBudgetAgentPeriodBox tnum">
+                      <div className="awbBudgetAgentPeriodHead">
+                        <span>
+                          所选区间（{costAnalytics.range.days} 天）等效{' '}
+                          <b>{fmtMoney(costAnalytics.agents[id].api_equivalent_usd, currency, fxRate, '$0.00')}</b>
+                        </span>
+                        {costAnalytics.agents[id].roi_multiple != null && (
+                          <span
+                            className={`awbTag ${
+                              costAnalytics.agents[id].roi_multiple >= 1 ? 'is-ok' : 'is-warn'
+                            }`}
+                          >
+                            区间回本 {costAnalytics.agents[id].roi_multiple.toFixed(1)}×
+                          </span>
+                        )}
+                      </div>
+                      {isSub && costAnalytics.agents[id].subscription_prorated_usd > 0 && (
+                        <div className="awbMuted">
+                          按天折算订阅费 {fmtMoney(costAnalytics.agents[id].subscription_prorated_usd, currency, fxRate)}
+                          {costAnalytics.agents[id].net_savings_usd != null && (
+                            <>
+                              {' · '}
+                              {costAnalytics.agents[id].net_savings_usd >= 0
+                                ? `订阅净省 ${fmtMoney(costAnalytics.agents[id].net_savings_usd, currency, fxRate)}`
+                                : `高于等效 API ${fmtMoney(Math.abs(costAnalytics.agents[id].net_savings_usd), currency, fxRate)}`}
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {isSub && accountingMode === 'actual_billing' && (
                     <div className="awbBudgetAgentSubNote tnum">
                       <span>本月等效 API 价值：{fmtMoney(row.month_api_usd, currency, fxRate, '$0.00')}</span>
@@ -1649,7 +1759,7 @@ export function BudgetPricingSection({
         </section>
       )}
 
-      {/* Today's Model Cost & Live Pricing Breakdown Table */}
+      {/* Today's Model Cost & Live Pricing Breakdown Table (Budget Tab) */}
       <section className="awbCard" aria-label="今日模型成本与实时单价明细">
         <div className="awbCardHead">
           <div>
@@ -1824,9 +1934,13 @@ export function BudgetPricingSection({
           </div>
         )}
       </section>
+        </>
+      )}
 
-      {/* Full Pricing Catalog & Online Calibration Panel */}
-      <section className="awbCard" aria-label="全量模型定价目录与在线校准">
+      {/* Sub-tab 3: Full Pricing Catalog & Online Calibration Panel */}
+      {subTab === 'pricing' && (
+        <>
+          <section className="awbCard" aria-label="全量模型定价目录与在线校准">
         <div className="awbCardHead">
           <div>
             <h3>全量模型定价目录 &amp; 在线校准</h3>
@@ -2271,6 +2385,8 @@ export function BudgetPricingSection({
           )}
         </div>
       </details>
+        </>
+      )}
     </div>
   )
 }

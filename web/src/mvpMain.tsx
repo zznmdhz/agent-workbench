@@ -37,6 +37,7 @@ import {
   type BudgetAlertLevel,
   type BudgetConfig,
   type BudgetStatus,
+  type CostAnalytics,
   type DashboardTab,
   type Freshness,
   type HeatView,
@@ -117,6 +118,8 @@ function App() {
   // Budget & Pricing state
   const [budgetStatus, setBudgetStatus] = useState<BudgetStatus | null>(null)
   const [budgetLoading, setBudgetLoading] = useState(false)
+  const [costAnalytics, setCostAnalytics] = useState<CostAnalytics | null>(null)
+  const [costLoading, setCostLoading] = useState(false)
   const [pricingCatalog, setPricingCatalog] = useState<PricingCatalog | null>(null)
   const [pricingLoading, setPricingLoading] = useState(false)
   const [pricingSyncing, setPricingSyncing] = useState(false)
@@ -481,6 +484,54 @@ function App() {
       controller.abort()
     }
   }, [csrf, deviceId, tick, activeTab])
+
+  // Period-scoped FinOps Cost Analytics fetch (responds to TopBar range/agent/model/device)
+  useEffect(() => {
+    if (!csrf || activeTab !== 'budget' || invalidRange) return
+    const params = new URLSearchParams({
+      day: start,
+      through: end,
+      tz: DEFAULT_TZ,
+    })
+    if (agent) params.set('agent', agent)
+    if (model) params.set('model', model)
+    if (deviceId) params.set('device_id', deviceId)
+
+    const url = `/v1/mvp/cost/analytics?${params}`
+    const cacheVersion = String(tick)
+    const cached = swrCache.get<CostAnalytics>(url)
+    if (cached) {
+      setCostAnalytics(cached.data)
+      if (swrCache.isFresh(cached, cacheVersion, 30_000)) {
+        setCostLoading(false)
+        return
+      }
+    }
+
+    let cancelled = false
+    const controller = new AbortController()
+    setCostLoading(true)
+    get<CostAnalytics>(url, controller.signal)
+      .then(res => {
+        if (!cancelled) {
+          swrCache.set(url, res, cacheVersion)
+          setCostAnalytics(res)
+        }
+      })
+      .catch(e => {
+        if (!cancelled && !isAbortError(e, controller.signal)) {
+          setBudgetActionErr(`区间成本分析读取失败：${String(e)}`)
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setCostLoading(false)
+      })
+
+    return () => {
+      cancelled = true
+      controller.abort()
+    }
+  }, [csrf, activeTab, start, end, agent, model, deviceId, tick, invalidRange])
 
   // Pricing catalog fetch (loaded when Budget & Pricing tab is open)
   useEffect(() => {
@@ -868,7 +919,7 @@ function App() {
       />
 
       <main className="awbMain">
-        {invalidRange && activeTab !== 'sessions' && activeTab !== 'budget' && (
+        {invalidRange && activeTab !== 'sessions' && (
           <div className="awbCallout is-err" role="alert">
             开始日期不能晚于结束日期。
           </div>
@@ -933,8 +984,10 @@ function App() {
         {activeTab === 'budget' && (
           <BudgetPricingSection
             budget={budgetStatus}
+            costAnalytics={costAnalytics}
             pricing={pricingCatalog}
             loading={budgetLoading}
+            costLoading={costLoading}
             pricingLoading={pricingLoading}
             syncing={pricingSyncing}
             savingConfig={savingBudgetConfig}
@@ -950,6 +1003,7 @@ function App() {
             onSyncPricing={handleSyncPricing}
             onSaveManualRate={handleSaveManualRate}
             onDeleteManualRate={handleDeleteManualRate}
+            onJumpToSession={handleJumpToSession}
             onRefresh={() => {
               swrCache.clear()
               setTick(v => v + 1)

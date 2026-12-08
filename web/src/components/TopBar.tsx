@@ -61,7 +61,7 @@ export interface TopBarProps {
 const TABS: { id: DashboardTab; label: string }[] = [
   { id: 'overview', label: '总览分析' },
   { id: 'models', label: '模型洞察' },
-  { id: 'budget', label: '预算与定价' },
+  { id: 'budget', label: '成本与预算' },
   { id: 'sessions', label: '会话浏览器' },
 ]
 
@@ -138,7 +138,7 @@ export function TopBar({
               ? '底库已同步'
               : '连接状态待核验'
 
-  const showGlobalFilters = activeTab !== 'sessions' && activeTab !== 'budget'
+  const showGlobalFilters = activeTab !== 'sessions'
 
   return (
     <header className="awbTopbar">

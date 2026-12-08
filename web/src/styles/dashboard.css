@@ -4473,3 +4473,622 @@ button.awbHeatCell:focus-visible {
     gap: 4px;
   }
 }
+
+/* ==========================================================================
+   FinOps Cost Analytics & 3-SubTab Workspace
+   ========================================================================== */
+
+.awbSubTabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 10px);
+  flex-wrap: wrap;
+}
+
+.awbSubTab {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-radius: var(--radius-sm, 7px);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.awbSubTab:hover {
+  color: var(--ink-primary);
+  background: var(--bg-muted);
+}
+
+.awbSubTab.is-active {
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  border-color: var(--border-default);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+.awbSubTabHint {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-muted);
+}
+
+.awbSubTabBadge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill, 999px);
+}
+
+.awbSubTabBadge.is-warn {
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+}
+
+.awbSubTabBadge.is-info {
+  background: rgba(37, 99, 235, 0.12);
+  color: var(--accent, #2563eb);
+}
+
+.awbFinopsWorkspace {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.awbFinopsEmpty {
+  padding: 40px 24px;
+  text-align: center;
+  color: var(--ink-muted);
+}
+
+.awbFinopsHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.awbFinopsHeaderMeta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.awbRangePill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.awbFinopsCompareHint {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.awbBtnCompact {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.awbFinopsKpiGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.awbKpiCard.is-hero {
+  border-top: 2.5px solid var(--accent, #2563eb);
+}
+
+.awbKpiValue.is-positive,
+.is-positive {
+  color: #059669;
+}
+
+[data-theme='dark'] .awbKpiValue.is-positive,
+[data-theme='dark'] .is-positive {
+  color: #34d399;
+}
+
+.awbKpiUnit {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-muted);
+}
+
+.awbKpiSub {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  margin-top: 4px;
+}
+
+.awbDeltaBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill, 999px);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.awbDeltaBadge.is-good {
+  background: rgba(5, 150, 105, 0.12);
+  color: #047857;
+}
+
+.awbDeltaBadge.is-bad {
+  background: rgba(225, 29, 72, 0.12);
+  color: #be123c;
+}
+
+.awbDeltaBadge.is-flat {
+  background: var(--bg-muted);
+  color: var(--ink-muted);
+}
+
+[data-theme='dark'] .awbDeltaBadge.is-good {
+  background: rgba(16, 185, 129, 0.18);
+  color: #34d399;
+}
+
+[data-theme='dark'] .awbDeltaBadge.is-bad {
+  background: rgba(244, 63, 94, 0.18);
+  color: #fb7185;
+}
+
+.awbTagBtn {
+  border: 0;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.awbFinopsChartControls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.awbInlineCheck {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.awbFinopsLegend {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.awbLegendItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.awbLegendItem i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+}
+
+.awbLegendItem i.is-dashed-line {
+  width: 16px;
+  height: 0;
+  border-top: 2px dashed var(--ink-muted);
+  border-radius: 0;
+}
+
+.awbLegendItem i.is-nocache-line {
+  width: 16px;
+  height: 0;
+  border-top: 2px dashed #e11d48;
+  border-radius: 0;
+}
+
+.awbFinopsChartWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.awbFinopsSvg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.awbGridLine {
+  stroke: var(--border-subtle);
+  stroke-width: 1;
+}
+
+.awbAxisText {
+  fill: var(--ink-muted);
+  font-size: 11px;
+}
+
+.awbChartHoverBand {
+  fill: var(--bg-muted);
+  opacity: 0.55;
+}
+
+.awbAvgRefLine {
+  stroke: var(--ink-muted);
+  stroke-width: 1.4;
+  stroke-dasharray: 5 4;
+}
+
+.awbNoCachePath {
+  stroke: #e11d48;
+  stroke-width: 1.8;
+  stroke-dasharray: 4 3;
+}
+
+.awbChartReadout {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm, 7px);
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.awbChartReadout strong {
+  color: var(--ink-primary);
+}
+
+.awbFinopsAttrGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.awbStructureList,
+.awbKindCostList,
+.awbBridgeList {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  margin-top: 4px;
+}
+
+.awbStructureRow,
+.awbBridgeRow {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.awbStructureTop,
+.awbBridgeTop,
+.awbKindCostHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.awbStructureLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ink-primary);
+  font-weight: 500;
+}
+
+.awbStructureLabel i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.awbStructureVal {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.awbStructureVal small {
+  color: var(--ink-muted);
+  font-size: 11px;
+}
+
+.awbMiniBarTrack {
+  height: 7px;
+  background: var(--bg-muted);
+  border-radius: var(--radius-pill, 999px);
+  overflow: hidden;
+}
+
+.awbMiniBarFill {
+  height: 100%;
+  border-radius: var(--radius-pill, 999px);
+  transition: width 220ms ease;
+}
+
+.awbKindCostItem {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm, 7px);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.awbKindCostMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.awbBridgeRow.is-total {
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-default);
+}
+
+.is-cost-up {
+  color: #be123c;
+}
+
+.is-cost-down {
+  color: #047857;
+}
+
+[data-theme='dark'] .is-cost-up {
+  color: #fb7185;
+}
+
+[data-theme='dark'] .is-cost-down {
+  color: #34d399;
+}
+
+.awbAttrFoot {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.awbInsightGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+}
+
+.awbInsightGrid .awbInsightCard {
+  padding: 12px 14px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--accent, #2563eb);
+  gap: 6px;
+}
+
+.awbInsightGrid .awbInsightCard.is-warn {
+  border-left-color: #d97706;
+}
+
+.awbInsightHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.awbInsightGrid .awbInsightCard h4 {
+  margin: 2px 0 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.awbInsightGrid .awbInsightCard p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.awbCompactSearch {
+  width: 220px;
+  max-width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12.5px;
+}
+
+.awbFinopsTable th.is-sortable {
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.awbFinopsTable th.is-sortable:hover {
+  color: var(--ink-primary);
+}
+
+.awbFinopsTable tr.is-clickable {
+  cursor: pointer;
+}
+
+.awbFinopsTable tr.is-selected {
+  background: var(--bg-subtle);
+}
+
+.awbModelCell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.awbAgentDot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.awbModelName {
+  font-weight: 600;
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  word-break: break-all;
+}
+
+.awbLcWarn {
+  color: #b45309;
+  font-weight: 600;
+}
+
+[data-theme='dark'] .awbLcWarn {
+  color: #fbbf24;
+}
+
+.awbDetailRow td {
+  background: var(--bg-subtle);
+  padding: 12px 14px;
+}
+
+.awbModelExpandGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.awbExpandChips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.awbExpandChips span {
+  padding: 3px 8px;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.awbSessionTitleCell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  max-width: 380px;
+}
+
+.awbSessionTitleText {
+  font-weight: 500;
+  color: var(--ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+
+.awbBudgetAgentPeriodBox {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm, 7px);
+  background: var(--bg-subtle);
+  border: 1px dashed var(--border-default);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.awbBudgetAgentPeriodHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.awbEmptyInline {
+  padding: 28px 16px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--ink-muted);
+  background: var(--bg-subtle);
+  border-radius: var(--radius-sm, 7px);
+}
+
+@media (max-width: 1120px) {
+  .awbFinopsKpiGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .awbFinopsAttrGrid,
+  .awbModelExpandGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .awbFinopsKpiGrid {
+    grid-template-columns: 1fr;
+  }
+  .awbSubTab {
+    flex: 1;
+    justify-content: center;
+    padding: 7px 10px;
+    font-size: 12px;
+  }
+  .awbSubTabHint {
+    display: none;
+  }
+  .awbCompactSearch {
+    width: 100%;
+  }
+}

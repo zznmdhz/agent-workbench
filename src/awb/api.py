@@ -748,11 +748,32 @@ def create_app(db_path: str | Path | None = None, *, desktop_mode: bool = False)
         except (ValueError, KeyError) as exc:
             raise HTTPException(422, str(exc)) from exc
 
+    @app.get('/v1/mvp/cost/analytics')
+    def mvp_cost_analytics(day: str, through: str | None = None,
+                           tz: str = 'Asia/Hong_Kong',
+                           agent: str | None = None,
+                           model: str | None = None,
+                           device_id: str | None = None,
+                           _: str = Depends(require_owner)):
+        from . import cost_analytics
+        try:
+            query_archive()
+            return cost_analytics.cost_analytics(
+                db, day, through or day, tz,
+                agent=agent or None,
+                model=model or None,
+                device_id=device_id or None,
+            )
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
     @app.put('/v1/mvp/budget/config')
     def mvp_budget_config(body: dict, _: None = Depends(require_owner_write)):
-        from . import budget
+        from . import budget, cost_analytics
         try:
-            return budget.save_budget_config(db, body)
+            res = budget.save_budget_config(db, body)
+            cost_analytics.invalidate_cache(db)
+            return res
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
@@ -763,20 +784,23 @@ def create_app(db_path: str | Path | None = None, *, desktop_mode: bool = False)
 
     @app.post('/v1/mvp/pricing/sync')
     def mvp_pricing_sync(tz: str = 'Asia/Hong_Kong', _: None = Depends(require_owner_write)):
-        from . import pricing_sync
+        from . import cost_analytics, pricing_sync
         try:
-            return pricing_sync.sync_official_pricing(db, tz=tz)
+            res = pricing_sync.sync_official_pricing(db, tz=tz)
+            cost_analytics.invalidate_cache(db)
+            return res
         except (ValueError, KeyError) as exc:
             raise HTTPException(422, str(exc)) from exc
 
     @app.put('/v1/mvp/pricing/models/{model_name:path}')
     def mvp_pricing_upsert_model(model_name: str, body: dict,
                                  _: None = Depends(require_owner_write)):
-        from . import pricing, pricing_sync
+        from . import cost_analytics, pricing, pricing_sync
         if not isinstance(body, dict):
             raise HTTPException(422, 'Request body must be a JSON object')
         try:
             pricing.upsert_manual_rate(db, model_name, body, effective_from=body.get('effective_from'))
+            cost_analytics.invalidate_cache(db)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         catalog = pricing_sync.pricing_catalog(db)
@@ -786,12 +810,13 @@ def create_app(db_path: str | Path | None = None, *, desktop_mode: bool = False)
 
     @app.delete('/v1/mvp/pricing/models/{model_name:path}')
     def mvp_pricing_delete_model(model_name: str, _: None = Depends(require_owner_write)):
-        from . import pricing, pricing_sync
+        from . import cost_analytics, pricing, pricing_sync
         cleaned = model_name.strip()
         if not cleaned:
             raise HTTPException(422, 'Invalid model name')
         try:
             pricing.delete_manual_rate(db, cleaned)
+            cost_analytics.invalidate_cache(db)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return {'deleted': cleaned, 'catalog': pricing_sync.pricing_catalog(db)}

@@ -2,6 +2,7 @@ import {
   avgTokensPerCall,
   fmt,
   fmtCacheRate,
+  fmtMoney,
   fmtPercent,
   fmtUsd,
   formatDateTime,
@@ -13,7 +14,10 @@ import {
   getAgentMeta,
   orderedAgents,
   precisionLabel,
+  type BudgetAccountingMode,
+  type BudgetCurrency,
   type Conversation,
+  type CostAnalytics,
   type DaySession,
   type ModelReportData,
   type ReportModel,
@@ -491,6 +495,139 @@ export function buildSessionConversationMarkdown(
         ``,
       )
     }
+  }
+  return lines.join('\n')
+}
+
+export function buildCostAnalyticsCsv(
+  data: CostAnalytics,
+  currency: BudgetCurrency,
+  fxRate: number,
+): { headers: string[]; rows: CsvCell[][] } {
+  const unit = currency === 'CNY' ? 'CNY' : 'USD'
+  const mult = currency === 'CNY' ? fxRate : 1
+  const headers = [
+    '类别',
+    '平台',
+    '模型 / 会话',
+    '调用数',
+    '总 Token',
+    '缓存命中率',
+    `等效成本 (${unit})`,
+    '占比 (%)',
+    `缓存节省 (${unit})`,
+    `综合单价 (${unit}/1M)`,
+    '长上下文次数',
+    `长上下文溢价 (${unit})`,
+  ]
+  const rows: CsvCell[][] = []
+  for (const m of data.models) {
+    rows.push([
+      '模型明细',
+      getAgentMeta(m.agent).label,
+      m.model,
+      m.requests,
+      m.total_tokens,
+      m.cache_hit_rate != null ? `${(m.cache_hit_rate * 100).toFixed(1)}%` : '—',
+      m.spend_usd != null ? (m.spend_usd * mult).toFixed(4) : '',
+      m.share_pct.toFixed(2),
+      m.savings_usd != null ? (m.savings_usd * mult).toFixed(4) : '',
+      m.blended_per_1m_usd != null ? (m.blended_per_1m_usd * mult).toFixed(4) : '',
+      m.long_context_requests,
+      (m.long_context_premium_usd * mult).toFixed(4),
+    ])
+  }
+  for (const s of data.top_sessions) {
+    rows.push([
+      'Top 高耗会话',
+      getAgentMeta(s.agent).label,
+      `${s.title} (${s.primary_model})`,
+      s.requests,
+      s.total_tokens,
+      s.cache_hit_rate != null ? `${(s.cache_hit_rate * 100).toFixed(1)}%` : '—',
+      (s.spend_usd * mult).toFixed(4),
+      s.share_pct.toFixed(2),
+      (s.savings_usd * mult).toFixed(4),
+      s.total_tokens > 0 ? (((s.spend_usd / s.total_tokens) * 1_000_000) * mult).toFixed(4) : '',
+      s.long_context_requests,
+      (s.long_context_premium_usd * mult).toFixed(4),
+    ])
+  }
+  return { headers, rows }
+}
+
+export function buildCostAnalyticsMarkdown(
+  data: CostAnalytics,
+  currency: BudgetCurrency,
+  fxRate: number,
+  mode: BudgetAccountingMode,
+): string {
+  const money = (v: number | null | undefined) => fmtMoney(v, currency, fxRate)
+  const s = data.summary
+  const c = data.comparison
+  const mainSpend = mode === 'equivalent_api' ? s.api_spend_usd : s.actual_spend_usd
+  const mainDaily = mode === 'equivalent_api' ? s.daily_avg_api_usd : s.daily_avg_actual_usd
+  const mainDelta = mode === 'equivalent_api' ? c.api_delta_pct : c.actual_delta_pct
+  const lines: string[] = [
+    `# Agent Workbench · AI 成本分析报告`,
+    ``,
+    `- **统计区间**：${data.range.start} 至 ${data.range.end}（共 ${data.range.days} 天，环比对比 ${data.range.prev_start} 至 ${data.range.prev_end}）`,
+    `- **核算口径**：${mode === 'equivalent_api' ? '等效 API 价值' : '实付账单（订阅按天折算 + API）'} · 展示币种 ${currency}`,
+    `- **区间总投入**：${money(mainSpend)}（日均 ${money(mainDaily)}，环比 ${mainDelta == null ? '—' : `${mainDelta >= 0 ? '+' : ''}${mainDelta.toFixed(1)}%`}）`,
+    `- **Prompt Cache 净节省**：${money(s.cache_savings_usd)}（无缓存原价 ${money(s.without_cache_usd)}，节省率 ${fmtPercent(s.cache_savings_rate)}）`,
+    `- **综合单位成本**：${s.blended_per_1m_usd != null ? `${money(s.blended_per_1m_usd)} / 1M Tokens` : '—'} · 单次 ${money(s.cost_per_request_usd)} · 单会话 ${money(s.cost_per_session_usd)}`,
+    `- **定价覆盖率**：${fmtPercent(s.coverage_rate)}（总处理 ${fmt(s.total_tokens)} Token · ${fmt(s.requests)} 次调用 · ${fmt(s.sessions)} 会话）`,
+    ``,
+    `## 一、五维 Token 成本构成`,
+    ``,
+    `| 成本项 | 金额 | 占比 |`,
+    `| --- | ---: | ---: |`,
+    ...data.cost_structure.items.map(
+      item => `| ${item.label} | ${money(item.usd)} | ${item.share_pct.toFixed(1)}% |`,
+    ),
+    ``,
+    `## 二、人工交互 vs 后台子任务归属`,
+    ``,
+    `| 类型 | 花费 | 占比 | 会话数 | 调用数 | 综合单价 (/1M) | 缓存命中率 |`,
+    `| --- | ---: | ---: | ---: | ---: | ---: | ---: |`,
+    ...(['interactive', 'internal', 'unknown'] as const).map(k => {
+      const row = data.kind_breakdown[k]
+      const label = k === 'interactive' ? '人工交互' : k === 'internal' ? '后台子任务 / Cron' : '来源未明'
+      return `| ${label} | ${money(row.spend_usd)} | ${row.share_pct.toFixed(1)}% | ${fmt(row.sessions)} | ${fmt(row.requests)} | ${row.blended_per_1m_usd != null ? money(row.blended_per_1m_usd) : '—'} | ${fmtCacheRate(row.cache_hit_rate)} |`
+    }),
+    ``,
+    `## 三、模型成本与单位效率矩阵`,
+    ``,
+    `| 平台 | 模型 | 调用数 | 总 Token | 等效花费 | 占比 | 综合单价 (/1M) | 缓存命中 | 缓存节省 | 长上下文溢价 |`,
+    `| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |`,
+    ...data.models.map(
+      m =>
+        `| ${getAgentMeta(m.agent).label} | ${mdCell(m.model)} | ${fmt(m.requests)} | ${fmt(m.total_tokens)} | ${money(m.spend_usd)} | ${m.share_pct.toFixed(1)}% | ${m.blended_per_1m_usd != null ? money(m.blended_per_1m_usd) : '—'} | ${fmtCacheRate(m.cache_hit_rate)} | ${money(m.savings_usd)} | ${money(m.long_context_premium_usd)} |`,
+    ),
+    ``,
+  ]
+
+  if (data.top_sessions.length > 0) {
+    lines.push(
+      `## 四、高成本 Top ${data.top_sessions.length} 会话（合计占 ${s.top10_session_share_pct.toFixed(1)}%）`,
+      ``,
+      `| # | 会话标题 | 平台 | 类型 | 主力模型 | 缓存率 | 等效花费 | 占比 |`,
+      `| ---: | --- | --- | --- | --- | ---: | ---: | ---: |`,
+      ...data.top_sessions.map(
+        (row, idx) =>
+          `| ${idx + 1} | ${mdCell(row.title)} | ${getAgentMeta(row.agent).label} | ${row.session_kind === 'interactive' ? '人工' : row.session_kind === 'internal' ? '后台' : '未明'} | ${mdCell(row.primary_model)} | ${fmtCacheRate(row.cache_hit_rate)} | ${money(row.spend_usd)} | ${row.share_pct.toFixed(1)}% |`,
+      ),
+      ``,
+    )
+  }
+
+  if (data.insights.length > 0) {
+    lines.push(`## 五、降本优化洞察`, ``)
+    for (const ins of data.insights) {
+      const impact = ins.impact_usd != null ? `（涉及 ${money(ins.impact_usd)}）` : ''
+      lines.push(`- **${ins.title}**${impact}：${ins.summary}`)
+    }
+    lines.push(``)
   }
   return lines.join('\n')
 }

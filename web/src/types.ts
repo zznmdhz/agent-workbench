@@ -768,3 +768,202 @@ export interface ManualRatePayload {
   locked: boolean
   effective_from?: string
 }
+
+export interface CostComponentBreakdown {
+  fresh_input: number
+  cached_input: number
+  cache_write: number
+  output: number
+  long_context_premium: number
+}
+
+export interface CostStructureItem {
+  key: keyof CostComponentBreakdown
+  label: string
+  usd: number
+  share_pct: number
+}
+
+export interface CostAnalyticsKindRow {
+  spend_usd: number
+  savings_usd: number
+  share_pct: number
+  tokens: number
+  requests: number
+  sessions: number
+  blended_per_1m_usd: number | null
+  cache_hit_rate: number | null
+  top_model: string | null
+}
+
+export interface CostAnalyticsAgentRow {
+  agent: string
+  billing_mode: AgentBillingMode
+  monthly_fee_usd: number
+  subscription_prorated_usd: number
+  api_equivalent_usd: number
+  actual_cost_usd: number
+  cache_savings_usd: number
+  without_cache_usd: number
+  total_tokens: number
+  priced_tokens: number
+  unpriced_tokens: number
+  requests: number
+  blended_per_1m_usd: number | null
+  long_context_requests: number
+  long_context_premium_usd: number
+  roi_multiple: number | null
+  net_savings_usd: number | null
+  recommendation: 'subscription_worth' | 'api_cheaper' | 'api_mode' | 'no_fee_configured'
+  prev_api_equivalent_usd: number
+  delta_pct: number | null
+}
+
+export interface CostAnalyticsSeriesPoint {
+  period: string
+  api_usd: number
+  actual_usd: number
+  without_cache_usd: number
+  cache_savings_usd: number
+  total_tokens: number
+  requests: number
+  by_component: CostComponentBreakdown
+  by_agent: Record<string, number>
+  by_model: Record<string, number>
+}
+
+export interface CostAnalyticsModelRow {
+  agent: string
+  model: string
+  requests: number
+  total_tokens: number
+  input_tokens: number
+  fresh_input_tokens: number
+  cached_input_tokens: number
+  cache_creation_tokens: number
+  output_tokens: number
+  priced: boolean
+  spend_usd: number | null
+  share_pct: number
+  without_cache_usd: number | null
+  savings_usd: number | null
+  blended_per_1m_usd: number | null
+  cost_per_request_usd: number | null
+  cache_hit_rate: number | null
+  long_context_requests: number
+  long_context_premium_usd: number
+  components: CostComponentBreakdown
+  rate: PricingRate | null
+}
+
+export interface CostAnalyticsSessionRow {
+  agent: string
+  native_id: string
+  device_id: string
+  title: string
+  session_kind: string
+  primary_model: string
+  requests: number
+  total_tokens: number
+  input_tokens: number
+  cached_input_tokens: number
+  cache_hit_rate: number | null
+  spend_usd: number
+  share_pct: number
+  savings_usd: number
+  long_context_requests: number
+  long_context_premium_usd: number
+  last_request: string
+}
+
+export interface CostAnalyticsInsight {
+  id: string
+  severity: 'warn' | 'info'
+  title: string
+  impact_usd: number | null
+  summary: string
+}
+
+export interface CostAnalytics {
+  range: {
+    start: string
+    end: string
+    days: number
+    prev_start: string
+    prev_end: string
+    granularity: 'day' | 'week' | 'month'
+    tz: string
+    agent: string | null
+    model: string | null
+    device_id: string | null
+  }
+  accounting_mode: BudgetAccountingMode
+  currency_display: BudgetCurrency
+  fx: {
+    usd_to_cny: number
+    updated_at: string | null
+    source: string | null
+  }
+  summary: {
+    api_spend_usd: number
+    actual_spend_usd: number
+    display_spend_usd: number
+    subscription_prorated_usd: number
+    api_only_spend_usd: number
+    daily_avg_api_usd: number
+    daily_avg_actual_usd: number
+    daily_avg_display_usd: number
+    without_cache_usd: number
+    cache_savings_usd: number
+    cache_savings_rate: number | null
+    cache_hit_rate: number | null
+    blended_per_1m_usd: number | null
+    cost_per_request_usd: number | null
+    cost_per_session_usd: number | null
+    total_tokens: number
+    priced_tokens: number
+    unpriced_tokens: number
+    coverage_rate: number | null
+    unpriced_models: string[]
+    requests: number
+    sessions: number
+    long_context_requests: number
+    long_context_premium_usd: number
+    top10_session_share_pct: number
+  }
+  comparison: {
+    prev_api_spend_usd: number
+    prev_actual_spend_usd: number
+    prev_display_spend_usd: number
+    prev_cache_savings_usd: number
+    prev_total_tokens: number
+    prev_priced_tokens: number
+    prev_requests: number
+    prev_sessions: number
+    prev_blended_per_1m_usd: number | null
+    prev_cache_hit_rate: number | null
+    api_delta_usd: number
+    api_delta_pct: number | null
+    actual_delta_usd: number
+    actual_delta_pct: number | null
+    display_delta_usd: number
+    display_delta_pct: number | null
+    savings_delta_pct: number | null
+    tokens_delta_pct: number | null
+    blended_delta_pct: number | null
+    cache_hit_rate_pp: number | null
+    volume_effect_usd: number
+    rate_mix_effect_usd: number
+  }
+  cost_structure: {
+    total_usd: number
+    items: CostStructureItem[]
+  }
+  kind_breakdown: Record<'interactive' | 'internal' | 'unknown', CostAnalyticsKindRow>
+  agents: Record<string, CostAnalyticsAgentRow>
+  top_model_names: string[]
+  series: CostAnalyticsSeriesPoint[]
+  models: CostAnalyticsModelRow[]
+  top_sessions: CostAnalyticsSessionRow[]
+  insights: CostAnalyticsInsight[]
+}
