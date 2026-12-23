@@ -457,7 +457,7 @@ def create_app(db_path: str | Path | None = None, *, desktop_mode: bool = False)
 
     @app.post("/v1/sources/register")
     def register_source(body: SourceRequest, _: None = Depends(require_owner_write)):
-        if body.agent not in {"codex", "hermes", "antigravity"} or body.content_policy not in {"full_content", "stats_only", "excluded"}:
+        if body.agent not in {"codex", "hermes", "antigravity", "nexus"} or body.content_policy not in {"full_content", "stats_only", "excluded"}:
             raise HTTPException(422, "Unsupported agent or content policy")
         with db.tx() as conn:
             device = conn.execute("SELECT 1 FROM devices WHERE id=? AND revoked_at IS NULL", (str(body.device_id),)).fetchone()
@@ -824,10 +824,13 @@ def create_app(db_path: str | Path | None = None, *, desktop_mode: bool = False)
     @app.get("/v1/mvp/activity/sessions")
     def mvp_activity_sessions(day: str, through: str | None = None,
                               tz: str = "Asia/Hong_Kong", agent: str | None = None,
+                              model: str | None = None,
                               q: str = "", device_id: str | None = None,
                               source_id: str | None = None, profile: str | None = None,
                               session_scope: str = 'conversation',
                               exclude_antigravity_subagents: bool = True,
+                              exclude_nexus: bool = False,
+                              session_source: str | None = None,
                               search_in: str = "all", sort: str = "recent",
                               min_text: int = Query(0, ge=0),
                               min_duration: int = Query(0, ge=0),
@@ -842,12 +845,106 @@ def create_app(db_path: str | Path | None = None, *, desktop_mode: bool = False)
                 min_text=min_text, min_duration=min_duration,
                 has_files=has_files, limit=limit, offset=offset, source_id=source_id, profile=profile,
                 session_scope=session_scope,
-                exclude_antigravity_subagents=exclude_antigravity_subagents)
+                exclude_antigravity_subagents=exclude_antigravity_subagents,
+                exclude_nexus=exclude_nexus,
+                session_source=session_source,
+                model=model or None)
             if result.get('projection', {}).get('state') == 'building':
                 return JSONResponse(result, status_code=202, headers={'Retry-After':'2'})
             return result
         except (ValueError, KeyError) as exc:
             raise HTTPException(422, "Invalid session date range or timezone") from exc
+
+    @app.get("/v1/mvp/overview/pulse")
+    def mvp_overview_pulse(day: str, through: str | None = None,
+                           tz: str = "Asia/Hong_Kong",
+                           agent: str | None = None,
+                           model: str | None = None,
+                           device_id: str | None = None,
+                           _: str = Depends(require_owner)):
+        from . import ux_views
+        try:
+            query_archive()
+            return ux_views.overview_pulse(
+                db, day, through or day, tz,
+                agent=agent or None, model=model or None, device_id=device_id or None,
+            )
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(422, "Invalid pulse filter") from exc
+
+    @app.get("/v1/mvp/search")
+    def mvp_global_search(q: str = "", device_id: str | None = None,
+                          limit: int = Query(24, ge=1, le=60),
+                          _: str = Depends(require_owner)):
+        from . import ux_views
+        query_archive()
+        return ux_views.global_search(db, q, device_id=device_id or None, limit=limit)
+
+    @app.get("/v1/mvp/activity/sessions/{agent}/{native_id}/summary")
+    def mvp_activity_session_summary(agent: str, native_id: str,
+                                     device_id: str | None = None,
+                                     _: str = Depends(require_owner)):
+        from . import ux_views
+        if agent not in archive_views.AGENTS:
+            raise HTTPException(422, "Invalid agent")
+        query_archive()
+        item = ux_views.single_session_summary(db, agent, native_id, device_id=device_id or None)
+        if item is None:
+            raise HTTPException(404, "Session not found")
+        return item
+
+    @app.get("/v1/mvp/activity/sessions/{agent}/{native_id}/outline")
+    def mvp_activity_session_outline(agent: str, native_id: str,
+                                     day: str | None = None, through: str | None = None,
+                                     tz: str = "Asia/Hong_Kong", view: str = "full",
+                                     device_id: str | None = None,
+                                     _: str = Depends(require_owner)):
+        from . import ux_views
+        try:
+            query_archive()
+            return ux_views.conversation_outline(
+                db, agent, native_id,
+                device_id=device_id or archive.local_device_id(db),
+                day=day, through=through, tz=tz, view=view,
+            )
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(422, "Invalid outline parameters") from exc
+
+    @app.get("/v1/mvp/nexus/retrospect")
+    def mvp_nexus_retrospect(day: str, through: str | None = None,
+                             tz: str = "Asia/Hong_Kong",
+                             device_id: str | None = None,
+                             _: str = Depends(require_owner)):
+        from . import nexus_bridge
+        try:
+            query_archive()
+            return nexus_bridge.nexus_retrospect(
+                db, day, through or day, tz, device_id=device_id or None,
+            )
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(422, "Invalid Nexus retrospect range") from exc
+
+    @app.post("/v1/mvp/nexus/reveal")
+    def mvp_nexus_reveal(body: RevealSessionFolder, request: Request,
+                         _: None = Depends(require_owner_write)):
+        require_local_desktop(request)
+        raw_path = (body.path or "").strip()
+        if not raw_path:
+            raise HTTPException(422, "Missing path")
+        allowed_root = Path(
+            os.environ.get("NEXUS_PROJECTS_ROOT", "")
+        ).resolve()
+        target = Path(raw_path).resolve()
+        if target != allowed_root and allowed_root not in target.parents:
+            raise HTTPException(403, "Path outside NexusProjects root")
+        folder = target if target.is_dir() else target.parent
+        if not folder.is_dir():
+            raise HTTPException(404, "Local folder is unavailable")
+        try:
+            open_folder(folder)
+        except OSError as exc:
+            raise HTTPException(503, "Could not open local folder") from exc
+        return {"opened": True, "folder": str(folder)}
 
     @app.get("/v1/mvp/activity/sessions/{agent}/{native_id}/inspector")
     def mvp_activity_session_inspector(agent: str, native_id: str,

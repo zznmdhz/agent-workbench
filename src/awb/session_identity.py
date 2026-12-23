@@ -20,7 +20,7 @@ _CREATED_COUNTS_MAX = 64
 KINDS = ('interactive', 'internal', 'unknown')
 SCOPES = ('conversation', 'internal', 'all')
 HERMES_SIZE_FACT = 'hermes-content-bytes-v1'
-_INTERNAL = {'tool', 'oneshot', 'subagent', 'cron', 'kanban', 'workflow', 'background'}
+_INTERNAL = {'tool', 'oneshot', 'subagent', 'cron', 'kanban', 'workflow', 'background', 'nexus_brain', 'nexus_task', 'nexus_cli'}
 _INTERACTIVE = {'desktop', 'gui', 'cli', 'local', 'discord', 'telegram', 'slack',
                 'whatsapp', 'imessage', 'signal', 'matrix', 'teams', 'qqbot', 'web', 'tui', 'vscode'}
 

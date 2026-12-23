@@ -372,7 +372,7 @@ def dashboard(db: Database, day: str, through: str, tz: str, *,
               agent: str | None = None, sync: bool = True, session_range: bool = False,
               codex_root: Path | None = None, claude_root: Path | None = None,
               hermes_path: Path | None = None) -> dict:
-    if agent not in {None, 'codex', 'claude', 'hermes', 'antigravity'}:
+    if agent not in {None, 'codex', 'claude', 'hermes', 'antigravity', 'nexus'}:
         raise ValueError('Invalid agent')
     first, last, range_start, range_end, zone = _range(day, through, tz)
     focus = date.fromisoformat(focus_day or day)
@@ -420,7 +420,7 @@ def dashboard(db: Database, day: str, through: str, tz: str, *,
                                    and r['start'] < end and r['end'] > start)}
     summary = measure(selected, range_start, range_end)
     by_agent = {name: measure([r for r in selected if r['agent'] == name], range_start, range_end)
-                for name in ('codex', 'claude', 'hermes', 'antigravity')}
+                for name in ('codex', 'claude', 'hermes', 'antigravity', 'nexus')}
     heatmap = []
     for key in keys:
         bucket_start, bucket_end = _bucket_bounds(key, grain, zone)
@@ -476,7 +476,7 @@ def session_browser(db: Database, day: str, through: str, tz: str, *,
                     agent: str | None = None, query: str = '', sync: bool = True,
                     codex_root: Path | None = None, claude_root: Path | None = None,
                     hermes_path: Path | None = None) -> dict:
-    if agent not in {None, 'codex', 'claude', 'hermes', 'antigravity'}:
+    if agent not in {None, 'codex', 'claude', 'hermes', 'antigravity', 'nexus'}:
         raise ValueError('Invalid agent')
     result = dashboard(db, day, through, tz, heatmap_view='custom',
                        session_range=True, sync=sync, codex_root=codex_root,
@@ -532,7 +532,7 @@ def session_browser(db: Database, day: str, through: str, tz: str, *,
                 selected.append({**row, 'match': match})
         sessions = selected
     counts = {name: sum(row['agent'] == name for row in sessions)
-              for name in ('codex', 'claude', 'hermes', 'antigravity')}
+              for name in ('codex', 'claude', 'hermes', 'antigravity', 'nexus')}
     visible = [row for row in sessions if agent in (None, row['agent'])]
     source_paths: dict[tuple[str, str], set[str]] = defaultdict(set)
     visible_keys = {(row['agent'], row['native_id']) for row in visible}
@@ -653,7 +653,7 @@ def _hermes_file_events(conn: sqlite3.Connection, native_id: str, cwd: str | Non
 
 def session_inspector(db: Database, agent: str, native_id: str, *,
                       hermes_path: Path | None = None) -> dict:
-    if agent not in {'codex', 'claude', 'hermes', 'antigravity'}:
+    if agent not in {'codex', 'claude', 'hermes', 'antigravity', 'nexus'}:
         raise ValueError('Invalid agent')
     sources = []
     events = []
@@ -738,7 +738,7 @@ def conversation(db: Database, agent: str, native_id: str, *, offset: int = 0,
                  tz: str = 'Asia/Hong_Kong', view: str = 'full',
                  codex_root: Path | None = None,
                  claude_root: Path | None = None, hermes_path: Path | None = None) -> dict:
-    if agent not in {'codex', 'claude', 'hermes', 'antigravity'}:
+    if agent not in {'codex', 'claude', 'hermes', 'antigravity', 'nexus'}:
         raise ValueError('Invalid agent')
     if view not in {'full', 'key'}:
         raise ValueError('Invalid conversation view')

@@ -26,7 +26,7 @@ RULES = 'usage-existing-reducer-v2'
 _REGISTRY = {}
 _REGISTRY_LOCK = Lock()
 _CURRENT = ContextVar('awb_usage_snapshot', default=None)
-_AGENTS = ('codex','claude','hermes','antigravity')
+_AGENTS = ('codex','claude','hermes','antigravity','nexus')
 _STATS = ('counter_intervals','unallocated_rows','missing_cache_read','missing_cache_write','unknown_call_count_rows')
 
 

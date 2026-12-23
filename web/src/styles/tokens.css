@@ -52,6 +52,11 @@
   --agent-antigravity-ink: #6d28d9;
   --agent-antigravity-border: #ddd6fe;
 
+  --agent-nexus: #0284c7;
+  --agent-nexus-soft: #e0f2fe;
+  --agent-nexus-ink: #0369a1;
+  --agent-nexus-border: #bae6fd;
+
   --agent-claude: #d97706;
   --agent-claude-soft: #fef3c7;
   --agent-claude-ink: #b45309;
@@ -203,6 +208,11 @@
   --agent-antigravity-soft: rgba(139, 92, 246, 0.18);
   --agent-antigravity-ink: #c4b5fd;
   --agent-antigravity-border: rgba(167, 139, 250, 0.36);
+
+  --agent-nexus: #38bdf8;
+  --agent-nexus-soft: rgba(14, 165, 233, 0.18);
+  --agent-nexus-ink: #7dd3fc;
+  --agent-nexus-border: rgba(56, 189, 248, 0.36);
 
   --agent-claude: #fbbf24;
   --agent-claude-soft: rgba(245, 158, 11, 0.18);

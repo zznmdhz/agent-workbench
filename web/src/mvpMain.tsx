@@ -24,8 +24,9 @@ import {
 import { swrCache } from './cache'
 
 applyTheme(initialTheme())
-import { BudgetPricingSection } from './components/BudgetPricingSection'
-import { ModelIntelligenceSection } from './components/ModelIntelligenceSection'
+import { CommandPaletteModal } from './components/CommandPaletteModal'
+import { ModelsAndCostSection } from './components/ModelsAndCostSection'
+import { NexusSection } from './components/NexusSection'
 import { OverviewSection } from './components/OverviewSection'
 import { SessionExplorerSection } from './components/SessionExplorerSection'
 import { TopBar } from './components/TopBar'
@@ -36,6 +37,7 @@ import {
   type ArchiveStatus,
   type BudgetAlertLevel,
   type BudgetConfig,
+  type BudgetCurrency,
   type BudgetStatus,
   type CostAnalytics,
   type DashboardTab,
@@ -43,7 +45,9 @@ import {
   type HeatView,
   type ManualRatePayload,
   type ModelReportData,
+  type ModelsCostSubView,
   type Overview,
+  type OverviewPulse,
   type PricingCatalog,
   type PricingSyncResult,
   type ProjectionMeta,
@@ -66,36 +70,99 @@ function detectPreset(start: string, end: string): string {
   return 'custom'
 }
 
+function readInitialUrlState(
+  defaultStart: string,
+  defaultEnd: string,
+): {
+  tab: DashboardTab
+  sub: ModelsCostSubView
+  from: string
+  to: string
+  agent: Agent | ''
+  model: string
+  device: string
+} {
+  try {
+    const sp = new URLSearchParams(window.location.search)
+    const rawTab = sp.get('tab') || ''
+    let tab: DashboardTab = 'overview'
+    let sub: ModelsCostSubView = sp.get('sub') === 'cost' ? 'cost' : 'models'
+    if (rawTab === 'sessions' || rawTab === 'nexus' || rawTab === 'models_cost') {
+      tab = rawTab
+    } else if (rawTab === 'models') {
+      tab = 'models_cost'
+      sub = 'models'
+    } else if (rawTab === 'budget' || rawTab === 'cost') {
+      tab = 'models_cost'
+      sub = 'cost'
+    }
+    const qFrom = sp.get('from') || ''
+    const qTo = sp.get('to') || ''
+    const validDates =
+      /^\d{4}-\d{2}-\d{2}$/.test(qFrom) &&
+      /^\d{4}-\d{2}-\d{2}$/.test(qTo) &&
+      qFrom <= qTo
+    return {
+      tab,
+      sub,
+      from: validDates ? qFrom : defaultStart,
+      to: validDates ? qTo : defaultEnd,
+      agent: (sp.get('agent') || '') as Agent | '',
+      model: sp.get('model') || '',
+      device: sp.get('device') || '',
+    }
+  } catch {
+    return {
+      tab: 'overview',
+      sub: 'models',
+      from: defaultStart,
+      to: defaultEnd,
+      agent: '',
+      model: '',
+      device: '',
+    }
+  }
+}
+
 function App() {
   const [csrf, setCsrf] = useState('')
   const [desktopMode, setDesktopMode] = useState(false)
   const [stopped, setStopped] = useState(false)
   const [error, setError] = useState('')
-  const [activeTab, setActiveTab] = useState<DashboardTab>('overview')
   const [theme, setTheme] = useState<ThemeMode>(() => initialTheme())
+  const [cmdOpen, setCmdOpen] = useState(false)
 
   useEffect(() => {
     applyTheme(theme)
   }, [theme])
 
-  // Core global filter state
-  const [initialStart, initialEnd] = useMemo(() => initialDashboardRange(), [])
-  const [start, setStart] = useState(initialStart)
-  const [end, setEnd] = useState(initialEnd)
-  const [preset, setPreset] = useState(() => detectPreset(initialStart, initialEnd))
+  const [savedStart, savedEnd] = useMemo(() => initialDashboardRange(), [])
+  const initUrl = useMemo(
+    () => readInitialUrlState(savedStart, savedEnd),
+    [savedStart, savedEnd],
+  )
+
+  const [activeTab, setActiveTab] = useState<DashboardTab>(initUrl.tab)
+  const [modelsCostSubView, setModelsCostSubView] = useState<ModelsCostSubView>(initUrl.sub)
+
+  // Single authoritative global filter state across ALL 4 workspaces
+  const [start, setStart] = useState(initUrl.from)
+  const [end, setEnd] = useState(initUrl.to)
+  const [preset, setPreset] = useState(() => detectPreset(initUrl.from, initUrl.to))
   const [heatView, setHeatView] = useState<HeatView>('custom')
   const [heatMetric, setHeatMetric] = useState<'token' | 'time'>('token')
   const [runtimeExpanded, setRuntimeExpanded] = useState(false)
   const [previousRange, setPreviousRange] = useState<[string, string] | null>(null)
-  const [deviceId, setDeviceId] = useState('')
-  const [agent, setAgent] = useState<Agent | ''>('')
-  const [model, setModel] = useState('')
+  const [deviceId, setDeviceId] = useState(initUrl.device)
+  const [agent, setAgent] = useState<Agent | ''>(initUrl.agent)
+  const [model, setModel] = useState(initUrl.model)
   const [modelChoices, setModelChoices] = useState<string[]>([])
   const [tick, setTick] = useState(0)
 
-  // Data slices (retained across transitions for zero-flash SWR rendering)
+  // Data slices
   const [usage, setUsage] = useState<Usage | null>(null)
   const [report, setReport] = useState<ModelReportData | null>(null)
+  const [pulse, setPulse] = useState<OverviewPulse | null>(null)
   const [projectionMeta, setProjectionMeta] = useState<ProjectionMeta | null>(null)
   const [loading, setLoading] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
@@ -113,10 +180,14 @@ function App() {
   const [syncMessage, setSyncMessage] = useState('')
 
   const [sessionBadgeCount, setSessionBadgeCount] = useState<number | undefined>(undefined)
+  const [nexusBadgeCount, setNexusBadgeCount] = useState<number | undefined>(undefined)
+  const [nexusHasAlert, setNexusHasAlert] = useState(false)
   const [sessionJump, setSessionJump] = useState<SessionJumpTarget | null>(null)
+  const [nexusJump, setNexusJump] = useState<SessionJumpTarget | null>(null)
 
-  // Budget & Pricing state
+  // Budget, Cost & Currency state
   const [budgetStatus, setBudgetStatus] = useState<BudgetStatus | null>(null)
+  const [currencyOverride, setCurrencyOverride] = useState<BudgetCurrency | null>(null)
   const [budgetLoading, setBudgetLoading] = useState(false)
   const [costAnalytics, setCostAnalytics] = useState<CostAnalytics | null>(null)
   const [costLoading, setCostLoading] = useState(false)
@@ -130,22 +201,67 @@ function App() {
   const [budgetActionErr, setBudgetActionErr] = useState('')
 
   const projectionRevRef = useRef('')
-
   const invalidRange = !start || !end || start > end
 
-  // Dynamically discover agents from backend responses so new agents (e.g. Antigravity)
-  // appear seamlessly without risking HTTP 422 before backend activation.
+  const effectiveCurrency: BudgetCurrency =
+    currencyOverride || budgetStatus?.config?.currency_display || 'USD'
+  const effectiveFxRate =
+    usage?.cost?.fx_usd_to_cny || budgetStatus?.fx_usd_to_cny || 7.25
+
   const activeAgents = useMemo(() => {
     const keys = [
       ...Object.keys(usage?.sources || {}),
       ...Object.keys(activity?.by_agent || {}),
     ]
-    return keys.length > 0 ? orderedAgents(keys) : ['hermes', 'codex', 'claude']
+    return keys.length > 0 ? orderedAgents(keys) : ['hermes', 'codex', 'antigravity', 'nexus', 'claude']
   }, [usage?.sources, activity?.by_agent])
 
+  // Persist range & sync bookmarkable URL query parameters
   useEffect(() => {
     if (!invalidRange) saveDashboardRange(start, end)
-  }, [start, end, invalidRange])
+    try {
+      const sp = new URLSearchParams()
+      if (activeTab !== 'overview') sp.set('tab', activeTab)
+      if (activeTab === 'models_cost' && modelsCostSubView === 'cost') sp.set('sub', 'cost')
+      sp.set('from', start)
+      sp.set('to', end)
+      if (agent) sp.set('agent', agent)
+      if (model) sp.set('model', model)
+      if (deviceId) sp.set('device', deviceId)
+      const nextUrl = `${window.location.pathname}?${sp.toString()}`
+      window.history.replaceState(null, '', nextUrl)
+    } catch {
+      // History API unavailable
+    }
+  }, [activeTab, modelsCostSubView, start, end, agent, model, deviceId, invalidRange])
+
+  // Global Hotkeys: Cmd/Ctrl+K for Instant Recall, Alt+1..4 for Workspaces
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setCmdOpen(v => !v)
+        return
+      }
+      if (e.altKey && !e.metaKey && !e.ctrlKey) {
+        if (e.key === '1') {
+          e.preventDefault()
+          setActiveTab('overview')
+        } else if (e.key === '2') {
+          e.preventDefault()
+          setActiveTab('sessions')
+        } else if (e.key === '3') {
+          e.preventDefault()
+          setActiveTab('nexus')
+        } else if (e.key === '4') {
+          e.preventDefault()
+          setActiveTab('models_cost')
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
 
   // Auth handshake
   useEffect(() => {
@@ -157,7 +273,7 @@ function App() {
       .catch(() => setError('无法连接工作台，请重新连接。无需密码。'))
   }, [])
 
-  // Freshness 10s polling with smooth reconnection resilience + today-only 60s auto-refresh
+  // Freshness 10s polling + today-only 60s auto-refresh
   useEffect(() => {
     if (!csrf) return
     let cancelled = false
@@ -180,7 +296,6 @@ function App() {
             dirty = true
             swrCache.markAllStale()
           }
-          // Never restart expensive multi-day/all-history queries on an automatic timer.
           if (
             dirty &&
             start === today() &&
@@ -196,11 +311,7 @@ function App() {
         .catch(() => {
           if (cancelled) return
           consecutiveFailures += 1
-          // Single transient hiccup keeps last known freshness quietly;
-          // show gentle amber reconnecting badge only after 2 consecutive failures.
-          if (consecutiveFailures >= 2) {
-            setReconnecting(true)
-          }
+          if (consecutiveFailures >= 2) setReconnecting(true)
         })
     }
 
@@ -269,7 +380,7 @@ function App() {
     return () => window.clearInterval(timer)
   }, [update?.state, update?.latest_version])
 
-  // Overview + Model Report fetch (SWR cached + non-destructive 503 retry)
+  // Overview + Model Report fetch
   useEffect(() => {
     if (!csrf || invalidRange) return
     const params = new URLSearchParams({
@@ -336,7 +447,7 @@ function App() {
             msg.includes('query_busy') ||
             msg.includes('query_budget_exceeded')
           if (retryable && attempts < 5 && !document.hidden) {
-            setError('统计投影正在初始化或更新中，已有结果不会被清空，2 秒后自动重试…')
+            setError('统计投影正在初始化或更新中，已有结果保留，2 秒后自动重试…')
             timer = window.setTimeout(fetchOverview, 2000)
             return
           }
@@ -353,7 +464,57 @@ function App() {
     }
   }, [csrf, start, end, agent, model, deviceId, heatView, tick, invalidRange])
 
-  // Session counts (for Overview KPI #4, SWR cached)
+  // Overview Pulse fetch (Period-over-Period Deltas, Recent Conversations & Nexus Summary)
+  useEffect(() => {
+    if (!csrf || invalidRange) return
+    const params = new URLSearchParams({
+      day: start,
+      through: end,
+      tz: DEFAULT_TZ,
+    })
+    if (agent) params.set('agent', agent)
+    if (model) params.set('model', model)
+    if (deviceId) params.set('device_id', deviceId)
+
+    const url = `/v1/mvp/overview/pulse?${params}`
+    const cacheVersion = String(tick)
+    const cached = swrCache.get<OverviewPulse>(url)
+    if (cached) {
+      setPulse(cached.data)
+      if (swrCache.isFresh(cached, cacheVersion, 30_000)) return
+    }
+
+    let cancelled = false
+    const ctrl = new AbortController()
+    get<OverviewPulse>(url, ctrl.signal)
+      .then(res => {
+        if (!cancelled) {
+          swrCache.set(url, res, cacheVersion)
+          setPulse(res)
+          const sum = res.nexus?.summary
+          if (res.nexus?.available && sum) {
+            setNexusBadgeCount(prev =>
+              prev !== undefined
+                ? prev
+                : (sum.task_runs_total || 0) + (sum.brain_with_actions || 0),
+            )
+            setNexusHasAlert(
+              (sum.task_runs_failed || 0) > 0 ||
+                (sum.brain_runs_error || 0) > 0 ||
+                (sum.dlq_count || 0) > 0,
+            )
+          }
+        }
+      })
+      .catch(() => {})
+
+    return () => {
+      cancelled = true
+      ctrl.abort()
+    }
+  }, [csrf, start, end, agent, model, deviceId, tick, invalidRange])
+
+  // Session counts
   useEffect(() => {
     if (!csrf || invalidRange) return
     const params = new URLSearchParams({ day: start, through: end, tz: DEFAULT_TZ })
@@ -384,12 +545,9 @@ function App() {
     }
   }, [csrf, start, end, agent, deviceId, tick, invalidRange])
 
-  // Lazy-load /v1/mvp/activity ONLY when Overview's Runtime mode or Runtime Detail Strip is open (SWR cached)
+  // First-screen Activity / Runtime fetch (promoted to Pillar KPI #2 on Overview!)
   useEffect(() => {
-    const needActivity =
-      activeTab === 'overview' && (heatMetric === 'time' || runtimeExpanded)
-    if (!csrf || invalidRange || !needActivity) return
-
+    if (!csrf || invalidRange || activeTab !== 'overview') return
     const todayStr = today()
     const focus = todayStr >= start && todayStr <= end ? todayStr : start
     const params = new URLSearchParams({
@@ -438,9 +596,9 @@ function App() {
       cancelled = true
       controller.abort()
     }
-  }, [csrf, start, end, heatView, agent, deviceId, tick, invalidRange, activeTab, heatMetric, runtimeExpanded])
+  }, [csrf, start, end, heatView, agent, deviceId, tick, invalidRange, activeTab])
 
-  // Budget status fetch (used by TopBar alert badge, Overview strip, and Budget tab)
+  // Budget status fetch
   useEffect(() => {
     if (!csrf) return
     const params = new URLSearchParams({
@@ -471,7 +629,12 @@ function App() {
         }
       })
       .catch(e => {
-        if (!cancelled && !isAbortError(e, controller.signal) && activeTab === 'budget') {
+        if (
+          !cancelled &&
+          !isAbortError(e, controller.signal) &&
+          activeTab === 'models_cost' &&
+          modelsCostSubView === 'cost'
+        ) {
           setBudgetActionErr(`预算核算读取失败：${String(e)}`)
         }
       })
@@ -483,11 +646,12 @@ function App() {
       cancelled = true
       controller.abort()
     }
-  }, [csrf, deviceId, tick, activeTab])
+  }, [csrf, deviceId, tick, activeTab, modelsCostSubView])
 
-  // Period-scoped FinOps Cost Analytics fetch (responds to TopBar range/agent/model/device)
+  // Period-scoped FinOps Cost Analytics fetch
   useEffect(() => {
-    if (!csrf || activeTab !== 'budget' || invalidRange) return
+    const needCost = activeTab === 'models_cost' && modelsCostSubView === 'cost'
+    if (!csrf || !needCost || invalidRange) return
     const params = new URLSearchParams({
       day: start,
       through: end,
@@ -531,11 +695,12 @@ function App() {
       cancelled = true
       controller.abort()
     }
-  }, [csrf, activeTab, start, end, agent, model, deviceId, tick, invalidRange])
+  }, [csrf, activeTab, modelsCostSubView, start, end, agent, model, deviceId, tick, invalidRange])
 
-  // Pricing catalog fetch (loaded when Budget & Pricing tab is open)
+  // Pricing catalog fetch
   useEffect(() => {
-    if (!csrf || activeTab !== 'budget') return
+    const needPricing = activeTab === 'models_cost' && modelsCostSubView === 'cost'
+    if (!csrf || !needPricing) return
     const url = '/v1/mvp/pricing'
     const cacheVersion = String(tick)
     const cached = swrCache.get<PricingCatalog>(url)
@@ -570,7 +735,7 @@ function App() {
       cancelled = true
       controller.abort()
     }
-  }, [csrf, activeTab, tick])
+  }, [csrf, activeTab, modelsCostSubView, tick])
 
   const budgetAlertLevel = useMemo<BudgetAlertLevel | null>(() => {
     const alerts = budgetStatus?.alerts
@@ -630,9 +795,7 @@ function App() {
   function handleToggleRuntimeExpanded() {
     if (runtimeExpanded || heatMetric === 'time') {
       setRuntimeExpanded(false)
-      if (heatMetric === 'time') {
-        setHeatMetric('token')
-      }
+      if (heatMetric === 'time') setHeatMetric('token')
     } else {
       setRuntimeExpanded(true)
     }
@@ -669,19 +832,66 @@ function App() {
     setModel(row.model)
   }
 
+  const handleJumpToTab = useCallback(
+    (tab: DashboardTab, subView?: ModelsCostSubView) => {
+      setActiveTab(tab)
+      if (tab === 'models_cost' && subView) {
+        setModelsCostSubView(subView)
+      }
+    },
+    [],
+  )
+
   const handleJumpToSession = useCallback((target: SessionJumpTarget) => {
-    setSessionJump(target)
-    setActiveTab('sessions')
+    if (target.agent === 'nexus' || target.nexus_ref_id) {
+      setNexusJump(target)
+      setActiveTab('nexus')
+    } else {
+      setSessionJump(target)
+      setActiveTab('sessions')
+    }
   }, [])
 
-  const handleInspectDaySessions = useCallback((day: string) => {
-    setSessionJump({ agent: '', native_id: '', device_id: '', day })
-    setActiveTab('sessions')
-  }, [])
+  const handleInspectDaySessions = useCallback(
+    (day: string) => {
+      if (!previousRange && (start !== day || end !== day)) {
+        setPreviousRange([start, end])
+      }
+      setStart(day)
+      setEnd(day)
+      setPreset(day === today() ? '1' : 'custom')
+      setHeatView('day')
+      setActiveTab('sessions')
+    },
+    [previousRange, start, end],
+  )
 
   const handleJumpConsumed = useCallback(() => {
     setSessionJump(null)
   }, [])
+
+  const handleNexusJumpConsumed = useCallback(() => {
+    setNexusJump(null)
+  }, [])
+
+  async function handleToggleCurrency() {
+    const next: BudgetCurrency = effectiveCurrency === 'CNY' ? 'USD' : 'CNY'
+    setCurrencyOverride(next)
+    if (csrf) {
+      try {
+        const updated = await put<BudgetConfig>(
+          '/v1/mvp/budget/config',
+          { currency_display: next },
+          csrf,
+        )
+        setBudgetStatus(prev => (prev ? { ...prev, config: updated } : prev))
+        setCurrencyOverride(null)
+        swrCache.markAllStale()
+      } catch {
+        // Keep responsive client override if backend write fails transiently
+      }
+    }
+  }
 
   async function refreshNow() {
     setRefreshing(true)
@@ -741,6 +951,7 @@ function App() {
     try {
       const updated = await put<BudgetConfig>('/v1/mvp/budget/config', patch, csrf)
       setBudgetStatus(prev => (prev ? { ...prev, config: updated } : prev))
+      if (patch.currency_display) setCurrencyOverride(null)
       setBudgetActionMsg('预算配置已保存并立即生效。')
       swrCache.clear()
       setTick(v => v + 1)
@@ -781,9 +992,7 @@ function App() {
         payload,
         csrf,
       )
-      if (res?.catalog) {
-        setPricingCatalog(res.catalog)
-      }
+      if (res?.catalog) setPricingCatalog(res.catalog)
       setBudgetActionMsg(`已保存「${modelName}」的单价设置并触发全站费用重算。`)
       swrCache.clear()
       setTick(v => v + 1)
@@ -803,9 +1012,7 @@ function App() {
         `/v1/mvp/pricing/models/${encodeURIComponent(modelName)}`,
         csrf,
       )
-      if (res?.catalog) {
-        setPricingCatalog(res.catalog)
-      }
+      if (res?.catalog) setPricingCatalog(res.catalog)
       setBudgetActionMsg(`已删除「${modelName}」的自定义单价并触发全站费用重算。`)
       swrCache.clear()
       setTick(v => v + 1)
@@ -848,13 +1055,20 @@ function App() {
     )
   }
 
-  const isSyncing = loading || activityLoading || refreshing || budgetLoading || pricingLoading || pricingSyncing
+  const isSyncing =
+    loading ||
+    activityLoading ||
+    refreshing ||
+    budgetLoading ||
+    pricingLoading ||
+    pricingSyncing
 
   return (
     <div className="awbApp">
       <TopBar
         activeTab={activeTab}
         onTabChange={setActiveTab}
+        onOpenCommandPalette={() => setCmdOpen(true)}
         csrf={csrf}
         desktopMode={desktopMode}
         update={update}
@@ -910,8 +1124,12 @@ function App() {
         onSaveSyncRoot={() => void saveSyncRoot()}
         syncMessage={syncMessage}
         modelCount={report?.models.length}
-        sessionCount={sessionBadgeCount}
+        sessionCount={sessionBadgeCount ?? usage?.session_counts?.interactive}
+        nexusCount={nexusBadgeCount}
+        nexusHasAlert={nexusHasAlert}
         budgetAlertLevel={budgetAlertLevel}
+        currency={effectiveCurrency}
+        onToggleCurrency={() => void handleToggleCurrency()}
         reconnecting={reconnecting}
         isSyncing={isSyncing}
         theme={theme}
@@ -919,7 +1137,7 @@ function App() {
       />
 
       <main className="awbMain">
-        {invalidRange && activeTab !== 'sessions' && (
+        {invalidRange && (
           <div className="awbCallout is-err" role="alert">
             开始日期不能晚于结束日期。
           </div>
@@ -945,6 +1163,7 @@ function App() {
           <OverviewSection
             data={usage}
             activity={activity}
+            pulse={pulse}
             freshness={freshness}
             sessionCounts={sessionCounts}
             projectionMeta={projectionMeta}
@@ -952,6 +1171,8 @@ function App() {
             start={start}
             end={end}
             agent={agent}
+            currency={effectiveCurrency}
+            fxRate={effectiveFxRate}
             heatView={heatView}
             heatMetric={heatMetric}
             runtimeExpanded={runtimeExpanded}
@@ -965,24 +1186,20 @@ function App() {
             onDrillDownGlobal={handleHeatmapDrillDown}
             onInspectDaySessions={handleInspectDaySessions}
             onJumpToSession={handleJumpToSession}
-            onJumpToTab={setActiveTab}
+            onJumpToTab={handleJumpToTab}
             budgetStatus={budgetStatus}
-            onOpenBudget={() => setActiveTab('budget')}
           />
         )}
 
-        {activeTab === 'models' && (
-          <ModelIntelligenceSection
-            data={report}
-            loading={loading}
+        {activeTab === 'models_cost' && (
+          <ModelsAndCostSection
+            subView={modelsCostSubView}
+            onSubViewChange={setModelsCostSubView}
+            reportData={report}
+            reportLoading={loading}
             activeModel={model}
             onSelectModel={handleSelectModel}
             onClearModel={() => setModel('')}
-          />
-        )}
-
-        {activeTab === 'budget' && (
-          <BudgetPricingSection
             budget={budgetStatus}
             costAnalytics={costAnalytics}
             pricing={pricingCatalog}
@@ -1011,7 +1228,7 @@ function App() {
           />
         )}
 
-        {/* Keep SessionExplorer mounted for 0ms instant tab switches */}
+        {/* Keep Conversations Workbench mounted for 0ms instant tab switches */}
         <div hidden={activeTab !== 'sessions'}>
           <SessionExplorerSection
             csrf={csrf}
@@ -1019,6 +1236,8 @@ function App() {
             archiveStatus={archiveStatus}
             dashboardStart={start}
             dashboardEnd={end}
+            dashboardAgent={agent === 'nexus' ? '' : agent}
+            dashboardModel={model}
             dashboardAgents={activeAgents}
             tick={tick}
             jumpTarget={sessionJump}
@@ -1027,13 +1246,47 @@ function App() {
           />
         </div>
 
-        <footer className="awbFooter">
-          <span>
-            Agent Workbench · 所有指标均源自已归档原生事实，缺失字段不补算，未知调用不归零。
-          </span>
-          <span>时区：Asia/Hong_Kong</span>
-        </footer>
+        {/* Dedicated Nexus White-Box Automation Retrospection Center */}
+        <div hidden={activeTab !== 'nexus'}>
+          <NexusSection
+            csrf={csrf}
+            desktopMode={desktopMode}
+            deviceId={deviceId}
+            archiveStatus={archiveStatus}
+            dashboardStart={start}
+            dashboardEnd={end}
+            dashboardAgents={activeAgents}
+            currency={effectiveCurrency}
+            fxRate={effectiveFxRate}
+            tick={tick}
+            jumpTarget={nexusJump}
+            onJumpConsumed={handleNexusJumpConsumed}
+            onCountChange={setNexusBadgeCount}
+            onAlertStateChange={setNexusHasAlert}
+          />
+        </div>
+
+        {activeTab !== 'sessions' && activeTab !== 'nexus' && (
+          <footer className="awbFooter">
+            <span>
+              Agent Workbench · 所有指标均源自已归档原生事实与只读任务库，缺失字段不补算，未知调用不归零。
+            </span>
+            <span>时区：Asia/Hong_Kong · 快捷键 ⌘K 全历史瞬时召回</span>
+          </footer>
+        )}
       </main>
+
+      <CommandPaletteModal
+        open={cmdOpen}
+        deviceId={deviceId}
+        recentSessions={pulse?.recent_sessions || []}
+        onClose={() => setCmdOpen(false)}
+        onSelectTab={handleJumpToTab}
+        onChooseRange={chooseRange}
+        onAllHistory={allHistory}
+        onFilterModel={m => setModel(m)}
+        onJumpToSession={handleJumpToSession}
+      />
     </div>
   )
 }

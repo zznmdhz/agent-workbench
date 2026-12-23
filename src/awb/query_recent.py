@@ -138,7 +138,7 @@ def _prepare(c, low, high, device_id):
       WITH eligible AS (
         SELECT *,json_extract(payload_json,'$.role') AS role,
           b_bool(json_extract(payload_json,'$.final')) AS final
-        FROM b_dedup m WHERE agent IN ('codex','claude','hermes','antigravity')
+        FROM b_dedup m WHERE agent IN ('codex','claude','hermes','antigravity','nexus')
           AND NOT EXISTS (SELECT 1 FROM b_message_keys k WHERE k.device_id=m.device_id
               AND k.agent=m.agent AND k.native_id=m.native_id)
           AND NOT (agent='codex' AND b_skip(json_extract(payload_json,'$.preview'))
@@ -161,7 +161,7 @@ def _prepare(c, low, high, device_id):
         SELECT t.*,m.occurred_at AS end_at FROM turns t JOIN numbered m
           ON m.device_id=t.device_id AND m.agent=t.agent AND m.native_id=t.native_id AND m.seq=t.end_seq)
       SELECT device_id,agent,native_id,start_at,end_at,
-        CASE agent WHEN 'codex' THEN 1 WHEN 'claude' THEN 2 WHEN 'hermes' THEN 3 ELSE 4 END,group_ord,end_seq
+        CASE agent WHEN 'codex' THEN 1 WHEN 'claude' THEN 2 WHEN 'hermes' THEN 3 WHEN 'antigravity' THEN 4 ELSE 5 END,group_ord,end_seq
       FROM spans WHERE b_us(end_at)>b_us(start_at)
         AND b_us(end_at)-b_us(start_at)<=:estimate_us''', {'estimate_us': MAX_ESTIMATE_SECONDS*1000000})
     c.execute('''CREATE TEMP TABLE b_candidates AS

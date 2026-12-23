@@ -71,7 +71,7 @@ class _CompactReader:
         # Other-agent runs with the same identity retain Codex suppression rules.
         targets = set(self.keys)
         if kind == 'run':
-            targets |= {(d, a, n) for d, _, n in self.keys for a in ('codex', 'claude', 'hermes', 'antigravity')}
+            targets |= {(d, a, n) for d, _, n in self.keys for a in ('codex', 'claude', 'hermes', 'antigravity', 'nexus')}
         by_origin_agent = defaultdict(set)
         origin_to_canonical = {}
         for device, agent, native in sorted(targets):
@@ -215,7 +215,8 @@ class SessionCatalog:
             raise
 
     def query(self, day, through, tz, device_id, *, agent, query, limit, offset,
-              session_scope='conversation', exclude_antigravity_subagents=False):
+              session_scope='conversation', exclude_antigravity_subagents=False,
+              exclude_nexus=False, session_source=None):
         from .archive_views import AGENTS
         from .session_identity import scope_sql, classifications
         scope_sql(session_scope)
@@ -242,6 +243,11 @@ class SessionCatalog:
                                 f"{kind}<>'internal'" if session_scope == 'conversation' else '1')
             if exclude_antigravity_subagents:
                 where += f" AND NOT (rows.agent='antigravity' AND ({kind}='internal' OR {source}='subagent'))"
+            if exclude_nexus:
+                where += " AND rows.agent<>'nexus'"
+            if session_source:
+                where += f" AND {source}=?"
+                params.append(session_source)
             counts = dict.fromkeys(AGENTS,0)
             for r in c.execute('SELECT agent,count(*) FROM rows WHERE '+where+' GROUP BY agent',params):
                 if r[0] in counts:counts[r[0]]=r[1]

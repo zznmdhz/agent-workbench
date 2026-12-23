@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS devices(
 );
 CREATE TABLE IF NOT EXISTS sources(
   id TEXT PRIMARY KEY, device_id TEXT NOT NULL REFERENCES devices(id),
-  agent TEXT NOT NULL CHECK(agent IN ('codex','hermes','antigravity')),
+  agent TEXT NOT NULL CHECK(agent IN ('codex','hermes','antigravity','nexus')),
   profile TEXT NOT NULL, execution_surface TEXT NOT NULL DEFAULT 'unknown',
   capability_json TEXT NOT NULL DEFAULT '{}', last_scan TEXT, last_event TEXT, last_error TEXT,
   created_at TEXT NOT NULL, UNIQUE(device_id,agent,profile)
@@ -265,13 +265,13 @@ class Database:
             sources_sql = db.execute(
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='sources'"
             ).fetchone()
-            if sources_sql and "'antigravity'" not in (sources_sql[0] or ""):
+            if sources_sql and ("'antigravity'" not in (sources_sql[0] or "") or "'nexus'" not in (sources_sql[0] or "")):
                 db.execute("PRAGMA foreign_keys=OFF")
                 try:
                     db.execute("BEGIN IMMEDIATE")
                     db.execute("""CREATE TABLE sources_new(
                       id TEXT PRIMARY KEY, device_id TEXT NOT NULL REFERENCES devices(id),
-                      agent TEXT NOT NULL CHECK(agent IN ('codex','hermes','antigravity')),
+                      agent TEXT NOT NULL CHECK(agent IN ('codex','hermes','antigravity','nexus')),
                       profile TEXT NOT NULL, execution_surface TEXT NOT NULL DEFAULT 'unknown',
                       capability_json TEXT NOT NULL DEFAULT '{}', last_scan TEXT, last_event TEXT, last_error TEXT,
                       created_at TEXT NOT NULL, UNIQUE(device_id,agent,profile)

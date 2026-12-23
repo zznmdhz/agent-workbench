@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.9.0 — Unified 4-Workspace UX, `⌘K` Recall, Trajectory Reader & Optional Read-Only Nexus Retrospection (2026-12-20)
+
+- **Unified 4-Workspace IA & Global `⌘K` Instant Recall (`web/src/mvpMain.tsx`, `CommandPaletteModal.tsx`, `ModelsAndCostSection.tsx`, `src/awb/ux_views.py`)**:
+  - Consolidated five fragmented tabs into four semantically balanced workspaces: **Overview (`全局总览`)**, **Session Explorer (`对话回溯`)**, **Automation (`Nexus 自动化`)**, and **Models & Cost (`模型与成本`)**, sharing one authoritative URL-synced timeframe, device, and currency (`USD` / `CNY`) context.
+  - Added `⌘K` / `Ctrl+K` command palette (`GET /v1/mvp/search`) for sub-100ms recall across full conversation history, `messages_fts`, summaries, file event paths, models, and optional automation records, plus `Alt+1..4` keyboard shortcuts.
+  - Redesigned the Overview into a 3-tier Bento cockpit promoting wall-clock active time, cumulative agent duration, and parallelism speedup to top-level KPIs, backed by `GET /v1/mvp/overview/pulse` with period-over-period deltas and 4-mode trend switching (`By Platform` / `Token Mix` / `Duration` / `Interactive vs Auto`).
+- **Agent-Native Trajectory Reader & Subagent Trees (`SessionExplorerSection.tsx`, `archive_views.py`, `ux_views.py`)**:
+  - Upgraded the session explorer to a viewport-locked dual-pane layout with immersive wide mode, `tokens_desc` sorting, and model filtering.
+  - Surfaced parent/subagent hierarchies via `parent_session_id` with inline expandable subagent trees and jump-back navigation, plus `GET /v1/mvp/activity/sessions/{agent}/{native_id}/summary` and `/outline`.
+  - Added default trajectory-folded reading view, right-side Turn Minimap outline, and `↑/↓` search-hit navigation.
+- **Optional Read-Only Automation Retrospection Bridge (`src/awb/nexus_bridge.py`, `NexusSection.tsx`, `tests/test_ux_redesign_and_nexus_bridge.py`)**:
+  - Added strictly read-only (`?mode=ro` + `PRAGMA query_only=ON`) SQLite retrospection (`GET /v1/mvp/nexus/retrospect`, configured via `AWB_NEXUS_DB_PATH` and `AWB_NEXUS_URL`) correlating external automation tasks, triage audits, watches, and deliverables with archived CLI transcripts and per-request Token usage.
+
+## 0.8.1 — Antigravity Collector, AI FinOps Cost Analytics & Query Performance Overhaul (2026-12-08)
+
+- Added read-only `antigravity` platform collector (`test_antigravity_collector.py`) and 3-second incremental realtime scanning.
+- Added period-scoped 3-tab AI FinOps budget & model pricing workspace (`src/awb/budget.py`, `pricing.py`, `test_budget_and_pricing.py`, `test_cost_analytics.py`), anomaly detection, and prompt-cache savings estimation.
+- Added incremental background activity projection (`src/awb/activity_projection.py`), FTS5 trigram pre-filtering, outbox write-lock & seq-gap healing, Markdown message rendering with export (CSV/Markdown), and dark mode with strict CSP compliance.
+
 ## 0.8.0 — Visible and recoverable Windows background (2026-10-06)
 
 - Add a native Windows tray with collection status, open/refresh/pause/resume/restart/log/exit actions; browser favicon, title and status bar distinguish successful collection, pending work and disconnection. No Electron or local password prompt.

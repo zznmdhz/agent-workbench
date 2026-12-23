@@ -1,7 +1,8 @@
-export type KnownAgent = 'codex' | 'claude' | 'hermes' | 'antigravity'
+export type KnownAgent = 'codex' | 'claude' | 'hermes' | 'antigravity' | 'nexus'
 export type Agent = KnownAgent | (string & {})
 
-export type DashboardTab = 'overview' | 'models' | 'budget' | 'sessions'
+export type DashboardTab = 'overview' | 'sessions' | 'nexus' | 'models_cost'
+export type ModelsCostSubView = 'models' | 'cost'
 
 export interface AgentMeta {
   id: string
@@ -15,7 +16,7 @@ export interface AgentMeta {
   precisionNote: string
 }
 
-export const AGENT_ORDER: readonly string[] = ['hermes', 'codex', 'antigravity', 'claude']
+export const AGENT_ORDER: readonly string[] = ['hermes', 'codex', 'antigravity', 'nexus', 'claude']
 
 export const AGENT_META: Record<string, AgentMeta> = {
   hermes: {
@@ -50,6 +51,17 @@ export const AGENT_META: Record<string, AgentMeta> = {
     border: 'var(--agent-antigravity-border)',
     precisionLabel: '逐请求 / 区间',
     precisionNote: '来自 Antigravity 会话与模型调用记录；支持逐请求及区间归属。',
+  },
+  nexus: {
+    id: 'nexus',
+    label: 'Antigravity CLI (Nexus)',
+    short: 'N',
+    color: 'var(--agent-nexus)',
+    soft: 'var(--agent-nexus-soft)',
+    ink: 'var(--agent-nexus-ink)',
+    border: 'var(--agent-nexus-border)',
+    precisionLabel: '逐请求精确',
+    precisionNote: '来自 Nexus 调用的 Antigravity CLI 原生记录；Token 与费用按实际调用模型精确统计，会话独立归档于 Nexus 页面。',
   },
   claude: {
     id: 'claude',
@@ -146,6 +158,12 @@ export interface Source extends Totals {
 
 export interface Trend extends Totals {
   period: string
+  by_agent?: Record<string, number>
+  by_kind?: {
+    interactive: number
+    internal: number
+    unknown: number
+  }
 }
 
 export interface ModelCost {
@@ -375,6 +393,19 @@ export interface Freshness {
   checked_at: string
 }
 
+export interface SubagentChild {
+  device_id: string
+  agent: Agent
+  native_id: string
+  title: string
+  session_kind: string
+  session_source: string
+  created_at?: string | null
+  last_at?: string | null
+  session_total_tokens?: number | null
+  session_tokens_partial?: boolean
+}
+
 export interface DaySession extends TimeTotals {
   agent: Agent
   native_id: string
@@ -385,6 +416,11 @@ export interface DaySession extends TimeTotals {
   title: string
   session_kind?: 'interactive' | 'internal' | 'unknown' | string
   session_source?: string | null
+  parent_session_id?: string | null
+  parent_title?: string | null
+  subagent_count?: number
+  subagent_total_tokens?: number | null
+  subagents?: SubagentChild[]
   first_at: string
   last_at: string
   messages: number
@@ -537,6 +573,10 @@ export interface SessionJumpTarget {
   day?: string
   title?: string
   session_kind?: string
+  inspector_tab?: 'conversation' | 'requests' | 'files'
+  query_highlight?: string
+  nexus_ref_kind?: 'task_run' | 'brain_audit'
+  nexus_ref_id?: string
 }
 
 export type BudgetCurrency = 'USD' | 'CNY'
@@ -966,4 +1006,327 @@ export interface CostAnalytics {
   models: CostAnalyticsModelRow[]
   top_sessions: CostAnalyticsSessionRow[]
   insights: CostAnalyticsInsight[]
+}
+
+/* ── UX Redesign: Pulse, Outline, Global Cmd+K Search & Nexus Retrospection ── */
+export interface PulseComparison {
+  prev_start: string
+  prev_end: string
+  days: number
+  tokens_pct: number | null
+  requests_pct: number | null
+  spend_pct: number | null
+  cache_hit_pp: number | null
+  wall_ms_pct: number | null
+  agent_ms_pct: number | null
+  interactive_sessions_pct: number | null
+}
+
+export interface NexusAwbSessionLink {
+  device_id: string
+  agent: 'nexus' | Agent
+  native_id: string
+  title?: string
+  total_tokens?: number | null
+  day?: string | null
+}
+
+export interface NexusDeliverableItem {
+  filename: string
+  path: string
+  size_bytes: number | null
+  exists: boolean
+}
+
+export interface NexusTaskRunItem {
+  run_id: string
+  task_id: string
+  task_title: string
+  task_status: string
+  task_role: string
+  parent_task_id: string | null
+  parent_task_title: string | null
+  project_id: string
+  project_title: string
+  harness_id: string
+  status: string
+  retry_count: number
+  duration_ms: number
+  tokens: {
+    fresh_input_tokens: number
+    cached_input_tokens: number
+    cache_creation_tokens: number
+    output_tokens: number
+    total_tokens: number
+  }
+  output_summary: string
+  error: string
+  deliverables: NexusDeliverableItem[]
+  folder_path: string
+  started_ms: number
+  started_at: string | null
+  finished_at: string | null
+  awb_session: NexusAwbSessionLink | null
+}
+
+export interface NexusProjectTaskItem {
+  task_id: string
+  parent_task_id: string | null
+  title: string
+  status: string
+  task_role: string
+  stage_label: string
+  harness_id: string
+  priority: string
+  summary: string
+  result_summary: string
+  folder_path: string
+  updated_at: string | null
+  last_activity_ms: number
+  total_tokens: number
+  total_duration_ms: number
+  deliverables: NexusDeliverableItem[]
+  runs: NexusTaskRunItem[]
+}
+
+export interface NexusProjectGroup {
+  project_id: string
+  project_title: string
+  project_summary: string
+  project_status: string
+  folder_path: string
+  total_runs: number
+  succeeded_runs: number
+  failed_runs: number
+  total_tokens: number
+  total_duration_ms: number
+  deliverables_count: number
+  last_activity_ms: number
+  last_activity_at?: string | null
+  tasks: NexusProjectTaskItem[]
+}
+
+export interface NexusTriageAction {
+  action: string
+  action_label: string
+  target_id: string
+  target_title: string
+  summary: string
+  seq?: number | null
+}
+
+export interface NexusTriageSkip {
+  target: string
+  seq?: number | null
+  reason: string
+}
+
+export interface NexusTriageAuditItem {
+  id: string
+  trigger_mode: string
+  trigger_label: string
+  patrol_cadence: string | null
+  from_seq: number | null
+  to_seq: number | null
+  brain_model: string
+  duration_ms: number
+  status: 'ok' | 'error' | string
+  error_text: string
+  tokens: {
+    fresh_input_tokens: number
+    cached_input_tokens: number
+    cache_creation_tokens: number
+    output_tokens: number
+    total_tokens: number
+  }
+  actions_taken: NexusTriageAction[]
+  actions_count: number
+  skipped_items: NexusTriageSkip[]
+  skipped_count: number
+  created_ms: number
+  created_at: string | null
+  awb_session: NexusAwbSessionLink | null
+}
+
+export interface NexusWatchItem {
+  id: string
+  project_id: string | null
+  project_title: string | null
+  task_id: string | null
+  task_title: string | null
+  watch_type: string
+  hint: string
+  status: string
+  triggered_seq: number | null
+  updated_ms: number
+  updated_at: string | null
+}
+
+export interface NexusSourceGapItem {
+  id: string
+  connector_id: string
+  gap_type: string
+  reason: string
+  start_at: string | null
+  end_at: string | null
+  created_ms: number
+}
+
+export interface NexusTimelineItem {
+  kind: 'task_run' | 'brain_audit' | 'source_gap'
+  id: string
+  ts_ms: number
+  occurred_at: string | null
+  status: string
+  silent?: boolean
+  trigger_mode?: string
+  badge: string
+  title: string
+  subtitle: string
+  summary: string
+  duration_ms: number
+  total_tokens: number
+  deliverables_count?: number
+  actions_count?: number
+  skipped_count?: number
+  awb_session?: NexusAwbSessionLink | null
+  ref_id: string
+}
+
+export interface NexusRetrospectSummary {
+  task_runs_total: number
+  task_runs_succeeded: number
+  task_runs_failed: number
+  task_runs_cancelled: number
+  task_duration_ms: number
+  task_tokens: number
+  deliverables_count: number
+  brain_runs_total: number
+  brain_runs_ok: number
+  brain_runs_error: number
+  brain_with_actions: number
+  brain_actions_count: number
+  brain_skipped_count: number
+  brain_duration_ms: number
+  brain_tokens: number
+  active_projects_count: number
+  watches_active: number
+  watches_triggered_in_range: number
+  source_gaps_in_range: number
+  dlq_count: number
+  by_trigger_mode: Record<
+    string,
+    {
+      label: string
+      count: number
+      with_actions: number
+      errors: number
+      tokens: number
+      duration_ms: number
+    }
+  >
+  by_harness: Record<string, number>
+}
+
+export interface NexusRetrospectData {
+  available: boolean
+  nexus_url: string
+  error?: string
+  range: { start: string; end: string; tz: string }
+  summary: NexusRetrospectSummary
+  task_runs: NexusTaskRunItem[]
+  project_groups: NexusProjectGroup[]
+  triage_audits: NexusTriageAuditItem[]
+  watches: NexusWatchItem[]
+  source_gaps: NexusSourceGapItem[]
+  timeline: NexusTimelineItem[]
+}
+
+export interface OverviewPulse {
+  comparison: PulseComparison | null
+  recent_sessions: DaySession[]
+  nexus: {
+    available: boolean
+    nexus_url: string
+    summary: Partial<NexusRetrospectSummary>
+    recent_items: NexusTimelineItem[]
+  }
+}
+
+export interface ConversationTurnMeta {
+  turn_number: number
+  message_id: string
+  view_index: number
+  occurred_at: string
+  preview: string
+  intermediate_steps: number
+  assistant_messages: number
+  duration_ms: number
+  files_touched: string[]
+  files_count: number
+  turn_tokens: number | null
+  api_calls: number
+  models: string[]
+}
+
+export interface ConversationOutline {
+  total_messages_full: number
+  total_messages_view: number
+  turn_count: number
+  turns: ConversationTurnMeta[]
+  parent_session: {
+    device_id: string
+    agent: Agent
+    native_id: string
+    title: string
+    day?: string | null
+  } | null
+  subagents: SubagentChild[]
+}
+
+export interface GlobalSearchSessionHit {
+  device_id: string
+  device_name?: string | null
+  agent: Agent
+  native_id: string
+  title: string
+  session_kind: string
+  session_source?: string | null
+  last_at: string
+  day?: string | null
+  match_type: string
+  excerpt: string
+  session_total_tokens?: number | null
+  session_tokens_partial?: boolean
+}
+
+export interface GlobalSearchNexusHit {
+  kind: 'nexus_task' | 'nexus_audit'
+  id: string
+  title: string
+  subtitle: string
+  excerpt: string
+  occurred_at: string | null
+  day?: string | null
+  awb_session?: NexusAwbSessionLink | null
+}
+
+export interface GlobalSearchFileHit {
+  device_id: string
+  agent: Agent
+  native_id: string
+  session_title: string
+  path: string
+  filename: string
+  relation: string
+  occurred_at: string | null
+  day?: string | null
+}
+
+export interface GlobalSearchResult {
+  query: string
+  sessions: GlobalSearchSessionHit[]
+  nexus: GlobalSearchNexusHit[]
+  files: GlobalSearchFileHit[]
+  models: string[]
 }

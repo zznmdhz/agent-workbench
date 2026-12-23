@@ -22,7 +22,7 @@ from .activity import (
 from .db import Database
 from .multi_usage import _add, _empty, _heatmap_keys, _range, _trend_dates, _values
 
-AGENTS = ('codex', 'claude', 'hermes', 'antigravity')
+AGENTS = ('codex', 'claude', 'hermes', 'antigravity', 'nexus')
 
 _USAGE_CACHE: OrderedDict[tuple, dict] = OrderedDict()
 _USAGE_LOCK = Lock()
@@ -197,6 +197,8 @@ def usage(db: Database, day: str, through: str, tz: str, *, agent: str | None = 
         all_usage, global_sources = usage_range(db, start, end, device_id=device_id)
         sources = {name: _empty() for name in AGENTS}
         trend = defaultdict(_empty)
+        trend_by_agent = defaultdict(lambda: dict.fromkeys(AGENTS, 0))
+        trend_by_kind = defaultdict(lambda: {'interactive': 0, 'internal': 0, 'unknown': 0})
         heatmap = defaultdict(_empty)
         models = defaultdict(_empty)
         sessions = defaultdict(lambda: {**_empty(), 'title': '', 'last_request': '', 'agent': '', 'device_id': ''})
@@ -320,6 +322,8 @@ def usage(db: Database, day: str, through: str, tz: str, *, agent: str | None = 
                         period = date.fromordinal(period).isoformat()
                     _add(trend[period], values)
                     trend[period]['request_count_unknown_rows']=trend[period].get('request_count_unknown_rows',0)+count_unknown
+                    trend_by_agent[period][name] += values['total_tokens']
+                    trend_by_kind[period][skind] += values['total_tokens']
                 if _bucket_attributed(row, zone, heat_grain):
                     heat_key = (f'{day_str}T{local_dt.hour:02d}'
                                 if heat_grain == 'hour' else local_date.replace(day=1).isoformat()
@@ -422,6 +426,7 @@ def usage(db: Database, day: str, through: str, tz: str, *, agent: str | None = 
             row for row in result_sessions
             if not _is_antigravity_subagent(row.get('agent'), row.get('session_kind'), row.get('session_source'))
         ]
+        trend_keys = _trend_dates(first, last, grain)
         result = {'status': 'ready', 'summary': summary, 'sources': source_meta,
                 'projection': (global_sources or {}).get('_projection'),
                 'diagnostics': (global_sources or {}).get('_diagnostics'),
@@ -432,7 +437,9 @@ def usage(db: Database, day: str, through: str, tz: str, *, agent: str | None = 
                            sorted(models.items(), key=lambda item: -item[1]['total_tokens'])],
                 'sessions': visible_sessions[:100], 'session_count': len(result_sessions),
                 'session_counts': sc,
-                'trend': [{'period': key, **trend[key]} for key in _trend_dates(first, last, grain)],
+                'trend': [{'period': key, **trend[key],
+                           'by_agent': dict(trend_by_agent[key]),
+                           'by_kind': dict(trend_by_kind[key])} for key in trend_keys],
                 'trend_granularity': grain, 'heatmap': [{'period': key, **heatmap[key]} for key in heat_keys],
                 'heatmap_view': heatmap_view, 'heatmap_granularity': heat_grain,
                 'unallocated_usage': [{'device_id': r['device_id'], 'agent': r['agent'],
@@ -677,7 +684,7 @@ def _activity_data(db: Database, device_id: str | None,
     verified = {row['native_id'] for row in intervals}
     intervals += _estimated([row for row in messages if row['agent'] == 'codex'
                              and row['native_id'] not in verified], 'codex')
-    for name in ('claude', 'hermes', 'antigravity'):
+    for name in ('claude', 'hermes', 'antigravity', 'nexus'):
         intervals += _estimated([row for row in messages if row['agent'] == name], name)
     return (messages, intervals, meta, range_messages) if include_range_messages else (messages, intervals, meta)
 
@@ -888,7 +895,9 @@ def _browser_uncached(db: Database, day: str, through: str, tz: str, *, agent: s
             has_files: bool = False, limit: int = 300,
             source_id: str | None = None, profile: str | None = None, _base=False,
             _session_keys=None, _reader=None, _windows=None, _offset=0, session_scope='all',
-            exclude_antigravity_subagents: bool = False) -> dict:
+            exclude_antigravity_subagents: bool = False,
+            exclude_nexus: bool = False,
+            session_source: str | None = None) -> dict:
     sort_keys = {'recent', 'oldest', 'text_desc', 'text_asc', 'duration_desc',
                  'duration_asc', 'storage_desc', 'storage_asc', 'messages_desc',
                  'messages_asc', 'files_desc'}
@@ -910,6 +919,7 @@ def _browser_uncached(db: Database, day: str, through: str, tz: str, *, agent: s
             day, through, tz, agent, needle, device_id, search_in, sort,
             min_text, min_duration, has_files, limit, _offset,
             source_id, profile, session_scope, exclude_antigravity_subagents,
+            exclude_nexus, session_source,
         )
         with _BROWSER_SEARCH_LOCK:
             cached = _BROWSER_SEARCH_CACHE.get(search_cache_key)
@@ -980,6 +990,8 @@ def _browser_uncached(db: Database, day: str, through: str, tz: str, *, agent: s
                 (row['session_kind'] == 'internal' if session_scope == 'internal' else row['session_kind'] != 'internal'))
                 and (not exclude_antigravity_subagents or not _is_antigravity_subagent(
                     row.get('agent'), row.get('session_kind'), row.get('session_source')))
+                and (not exclude_nexus or row.get('agent') != 'nexus')
+                and (not session_source or (row.get('session_source') or '') == session_source)
                 and (not needle or row.get('match'))
                 and (not source_id or row.get('source_id') == source_id)
                 and (profile is None or row.get('profile') == profile)
@@ -1072,6 +1084,7 @@ def _add_session_metadata(db: Database, rows: list[dict]) -> None:
     if not rows:
         return
     from .usage_projection import ProjectionInitializing, projection
+    from .ux_views import attach_subagent_metadata
 
     keys = [_session_key(row) for row in rows]
     with db.read() as conn:
@@ -1085,6 +1098,7 @@ def _add_session_metadata(db: Database, rows: list[dict]) -> None:
         name = names.get(row['device_id'])
         row['device_name'] = (name or '').strip() or None
         row['session_total_tokens'], row['session_tokens_partial'] = totals.get(key, (None, False))
+    attach_subagent_metadata(db, rows)
 
 
 def browser(db: Database, day: str, through: str, tz: str, *, agent: str | None = None,
@@ -1093,12 +1107,77 @@ def browser(db: Database, day: str, through: str, tz: str, *, agent: str | None 
             has_files: bool = False, limit: int = 300,
             source_id: str | None = None, profile: str | None = None, offset: int = 0,
             session_scope: str = 'conversation',
-            exclude_antigravity_subagents: bool = False) -> dict:
+            exclude_antigravity_subagents: bool = False,
+            exclude_nexus: bool = False,
+            session_source: str | None = None,
+            model: str | None = None) -> dict:
     from .query_browser import browser as query_browser
-    result = query_browser(db, day, through, tz, agent=agent, query=query,
-        device_id=device_id, search_in=search_in, sort=sort, min_text=min_text,
-        min_duration=min_duration, has_files=has_files, limit=limit, offset=offset,
-        source_id=source_id, profile=profile, session_scope=session_scope,
-        exclude_antigravity_subagents=exclude_antigravity_subagents)
-    _add_session_metadata(db, result.get('sessions', []))
-    return result
+    token_sort = sort in {'tokens_desc', 'tokens_asc'}
+    if not token_sort and not model:
+        result = query_browser(db, day, through, tz, agent=agent, query=query,
+            device_id=device_id, search_in=search_in, sort=sort, min_text=min_text,
+            min_duration=min_duration, has_files=has_files, limit=limit, offset=offset,
+            source_id=source_id, profile=profile, session_scope=session_scope,
+            exclude_antigravity_subagents=exclude_antigravity_subagents,
+            exclude_nexus=exclude_nexus, session_source=session_source)
+        _add_session_metadata(db, result.get('sessions', []))
+        return result
+
+    # Extended UX sort/filter path: Token consumption sort and/or Model session filter
+    if not 1 <= limit <= 1000 or offset < 0:
+        raise ValueError('Invalid session filter')
+    base_sort = 'recent' if token_sort else sort
+    # Collect full candidate set across pages up to 1000 batch chunks
+    all_sessions: list[dict] = []
+    batch_offset = 0
+    while True:
+        chunk = query_browser(db, day, through, tz, agent=agent, query=query,
+            device_id=device_id, search_in=search_in, sort=base_sort, min_text=min_text,
+            min_duration=min_duration, has_files=has_files, limit=1000, offset=batch_offset,
+            source_id=source_id, profile=profile, session_scope=session_scope,
+            exclude_antigravity_subagents=exclude_antigravity_subagents,
+            exclude_nexus=exclude_nexus, session_source=session_source)
+        if 'sessions' not in chunk:
+            return chunk
+        rows_chunk = chunk['sessions']
+        all_sessions.extend(rows_chunk)
+        if len(all_sessions) >= chunk.get('session_count', 0) or len(rows_chunk) < 1000 or len(all_sessions) >= 5000:
+            break
+        batch_offset += 1000
+
+    if model:
+        from .raw_archive import usage_range
+        _, _, low_dt, high_dt, _ = _range(day, through, tz)
+        u_rows, _ = usage_range(db, low_dt, high_dt, device_id=device_id, agent=agent)
+        model_keys = {
+            (r['device_id'], r['agent'], r['native_id'])
+            for r in u_rows
+            if (r.get('model') or 'unknown') == model
+        }
+        all_sessions = [r for r in all_sessions if _session_key(r) in model_keys]
+
+    _add_session_metadata(db, all_sessions)
+
+    if token_sort:
+        desc = sort == 'tokens_desc'
+        all_sessions.sort(
+            key=lambda r: (
+                r.get('session_total_tokens') if r.get('session_total_tokens') is not None
+                else (-1 if desc else float('inf')),
+                r.get('last_at') or '',
+            ),
+            reverse=desc,
+        )
+
+    counts = {name: sum(r['agent'] == name for r in all_sessions) for name in AGENTS}
+    total_cnt = len(all_sessions)
+    page = all_sessions[offset:offset + limit]
+    return {
+        'day': day,
+        'through': through,
+        'query': query,
+        'counts': counts,
+        'session_count': total_cnt,
+        'sessions': page,
+        'sort': sort,
+    }

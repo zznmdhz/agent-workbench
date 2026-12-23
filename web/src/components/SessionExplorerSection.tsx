@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   DEFAULT_TZ,
   dayOf,
@@ -8,6 +8,7 @@ import {
   formatBytes,
   formatDateTime,
   formatDuration,
+  formatDurationCompact,
   formatRelative,
   formatTimeShort,
   friendlyDeviceName,
@@ -15,8 +16,6 @@ import {
   isAbortError,
   post,
   requestCountLabel,
-  shiftDay,
-  today,
 } from '../api'
 import { swrCache } from '../cache'
 import {
@@ -30,17 +29,20 @@ import {
 import { HighlightText, MarkdownMessage } from './MarkdownMessage'
 import {
   getAgentMeta,
-  orderedAgents,
   precisionLabel,
   type Agent,
   type ArchiveStatus,
   type Conversation,
+  type ConversationItem,
+  type ConversationOutline,
+  type ConversationTurnMeta,
   type DaySession,
   type SessionBrowser,
   type SessionInspector,
   type SessionJumpTarget,
   type SessionPreparing,
   type SessionRequestsResponse,
+  type SubagentChild,
 } from '../types'
 
 function formatEvidence(raw: unknown): string {
@@ -74,20 +76,82 @@ function formatEvidence(raw: unknown): string {
   return String(raw)
 }
 
-interface SessionExplorerSectionProps {
+function cleanUserPromptBody(raw: string): string {
+  if (!raw) return ''
+  return raw.replace(/^\s*<USER_REQUEST>\s*/i, '').replace(/\s*<\/USER_REQUEST>\s*$/i, '')
+}
+
+type TrajectoryBlock =
+  | {
+      kind: 'message'
+      msg: ConversationItem
+      turnMeta?: ConversationTurnMeta
+    }
+  | {
+      kind: 'capsule'
+      id: string
+      steps: ConversationItem[]
+      turnMeta?: ConversationTurnMeta
+    }
+
+function buildTrajectoryBlocks(
+  items: ConversationItem[],
+  turnByMsgId: Map<string, ConversationTurnMeta>,
+): TrajectoryBlock[] {
+  const blocks: TrajectoryBlock[] = []
+  let i = 0
+  while (i < items.length) {
+    const cur = items[i]
+    if (cur.role === 'user') {
+      blocks.push({
+        kind: 'message',
+        msg: cur,
+        turnMeta: turnByMsgId.get(cur.id),
+      })
+      i += 1
+      continue
+    }
+    // Group consecutive non-user messages in the same turn
+    const run: ConversationItem[] = []
+    while (i < items.length && items[i].role !== 'user') {
+      run.push(items[i])
+      i += 1
+    }
+    if (run.length <= 1) {
+      blocks.push({ kind: 'message', msg: run[0] })
+    } else {
+      const intermediate = run.slice(0, -1)
+      const finalReply = run[run.length - 1]
+      blocks.push({
+        kind: 'capsule',
+        id: `cap-${intermediate[0].id}`,
+        steps: intermediate,
+      })
+      blocks.push({ kind: 'message', msg: finalReply })
+    }
+  }
+  return blocks
+}
+
+export interface SessionExplorerSectionProps {
   csrf: string
   deviceId: string
   archiveStatus: ArchiveStatus | null
   dashboardStart: string
   dashboardEnd: string
+  dashboardAgent?: Agent | ''
+  dashboardModel?: string
   dashboardAgents: string[]
   tick: number
   jumpTarget: SessionJumpTarget | null
   onJumpConsumed: () => void
   onCountChange?: (count: number | undefined) => void
+  nexusMode?: boolean
+  embedded?: boolean
 }
 
 type InspectorTab = 'conversation' | 'requests' | 'files'
+type ReaderMode = 'trajectory' | 'key' | 'full'
 
 export function SessionExplorerSection({
   csrf,
@@ -95,20 +159,26 @@ export function SessionExplorerSection({
   archiveStatus,
   dashboardStart,
   dashboardEnd,
-  dashboardAgents,
+  dashboardAgent = '',
+  dashboardModel = '',
   tick,
   jumpTarget,
   onJumpConsumed,
   onCountChange,
+  nexusMode = false,
+  embedded = false,
 }: SessionExplorerSectionProps) {
-  const [sessionStart, setSessionStart] = useState(today)
-  const [sessionEnd, setSessionEnd] = useState(today)
-  const [sessionAgent, setSessionAgent] = useState<Agent | ''>('')
+  const sessionStart = dashboardStart
+  const sessionEnd = dashboardEnd
+  const effectiveAgent: Agent | '' = nexusMode ? 'nexus' : dashboardAgent
+
   const [sessionScope, setSessionScope] = useState<'conversation' | 'internal' | 'all'>(
-    'conversation',
+    nexusMode ? 'all' : 'conversation',
   )
+  const [nexusSourceFilter, setNexusSourceFilter] = useState<'' | 'nexus_task' | 'nexus_brain'>('')
   const [sessionSearch, setSessionSearch] = useState('')
   const [sessionQuery, setSessionQuery] = useState('')
+  const [highlightOverride, setHighlightOverride] = useState('')
   const [sessionSearchIn, setSessionSearchIn] = useState('all')
   const [sessionSort, setSessionSort] = useState('recent')
   const [sessionMinText, setSessionMinText] = useState(0)
@@ -122,15 +192,22 @@ export function SessionExplorerSection({
   const [error, setError] = useState('')
 
   const [selected, setSelected] = useState<DaySession | null>(null)
-  const [pendingSelect, setPendingSelect] = useState<SessionJumpTarget | null>(null)
+  const [pinnedSession, setPinnedSession] = useState<DaySession | null>(null)
+  const [expandedParents, setExpandedParents] = useState<Record<string, boolean>>({})
+  const [focusReader, setFocusReader] = useState(false)
+  const [showOutline, setShowOutline] = useState(true)
+  const [expandedCapsules, setExpandedCapsules] = useState<Record<string, boolean>>({})
+  const [scrollToMsgId, setScrollToMsgId] = useState<string | null>(null)
 
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('conversation')
-  const [convView, setConvView] = useState<'key' | 'full'>('key')
+  const [readerMode, setReaderMode] = useState<ReaderMode>('trajectory')
   const [convOffset, setConvOffset] = useState(0)
   const [conversation, setConversation] = useState<Conversation | null>(null)
+  const [outline, setOutline] = useState<ConversationOutline | null>(null)
   const [convError, setConvError] = useState('')
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [copiedConvMd, setCopiedConvMd] = useState(false)
+  const [hitCursor, setHitCursor] = useState(0)
 
   const [reqScope, setReqScope] = useState<'session' | 'filter'>('session')
   const [reqData, setReqData] = useState<SessionRequestsResponse | null>(null)
@@ -143,52 +220,98 @@ export function SessionExplorerSection({
 
   const filtersRef = useRef('')
   const pageRef = useRef(0)
+  const msgContainerRef = useRef<HTMLDivElement | null>(null)
 
   const invalidRange = !sessionStart || !sessionEnd || sessionStart > sessionEnd
-  const isSyncedWithDashboard =
-    sessionStart === dashboardStart && sessionEnd === dashboardEnd
+  const backendConvView: 'key' | 'full' = readerMode === 'key' ? 'key' : 'full'
+  const activeHighlight = highlightOverride || sessionQuery
 
-  // Handle jump from Overview Top Sessions or Heatmap
+  // Direct single-session resolver (guarantees 0 blindspots across all history & subagents!)
+  const selectByIdentity = useCallback(
+    (
+      targetAgent: Agent,
+      targetNativeId: string,
+      targetDeviceId?: string,
+      desiredTab: InspectorTab = 'conversation',
+      highlight?: string,
+    ) => {
+      setInspectorTab(desiredTab)
+      setConvOffset(0)
+      setExpandedCapsules({})
+      setFolderStatus('')
+      if (highlight !== undefined) setHighlightOverride(highlight)
+
+      const existing = browser?.sessions.find(
+        row =>
+          row.agent === targetAgent &&
+          row.native_id === targetNativeId &&
+          (!targetDeviceId || row.device_id === targetDeviceId),
+      )
+      if (existing) {
+        setSelected(existing)
+        return
+      }
+
+      const params = targetDeviceId
+        ? `?device_id=${encodeURIComponent(targetDeviceId)}`
+        : ''
+      get<DaySession>(
+        `/v1/mvp/activity/sessions/${targetAgent}/${encodeURIComponent(targetNativeId)}/summary${params}`,
+      )
+        .then(summaryRow => {
+          setPinnedSession(summaryRow)
+          setSelected(summaryRow)
+        })
+        .catch(e => {
+          if (!isAbortError(e)) {
+            setError(`无法定位目标会话：${String(e)}`)
+          }
+        })
+    },
+    [browser?.sessions],
+  )
+
+  // Handle jump from Overview, Heatmap, or Cmd+K
   useEffect(() => {
     if (!jumpTarget) return
-    if (jumpTarget.day && /^\d{4}-\d{2}-\d{2}$/.test(jumpTarget.day)) {
-      if (jumpTarget.native_id) {
-        // Specific session jump: ensure date window covers both dashboard range and session's last_request day
-        const startBound =
-          jumpTarget.day < dashboardStart ? jumpTarget.day : dashboardStart
-        const endBound = jumpTarget.day > dashboardEnd ? jumpTarget.day : dashboardEnd
-        setSessionStart(startBound)
-        setSessionEnd(endBound)
-        setSessionAgent(jumpTarget.agent || '')
-        setSessionScope(jumpTarget.session_kind === 'internal' ? 'all' : 'conversation')
-        setSessionSearch('')
-        setSessionQuery('')
-        setPendingSelect(jumpTarget)
-      } else {
-        // Day-only inspection jump from Heatmap
-        setSessionStart(jumpTarget.day)
-        setSessionEnd(jumpTarget.day)
-        setSessionAgent('')
-        setSelected(null)
-        setPendingSelect(null)
-      }
+    if (jumpTarget.native_id && jumpTarget.agent) {
+      selectByIdentity(
+        jumpTarget.agent,
+        jumpTarget.native_id,
+        jumpTarget.device_id || undefined,
+        jumpTarget.inspector_tab || 'conversation',
+        jumpTarget.query_highlight || '',
+      )
     }
     onJumpConsumed()
-  }, [jumpTarget, dashboardStart, dashboardEnd, onJumpConsumed])
+  }, [jumpTarget, selectByIdentity, onJumpConsumed])
 
   // Debounce search input
   useEffect(() => {
-    const timer = window.setTimeout(() => setSessionQuery(sessionSearch.trim()), 350)
+    const timer = window.setTimeout(() => {
+      setSessionQuery(sessionSearch.trim())
+      if (sessionSearch.trim()) setHighlightOverride('')
+    }, 300)
     return () => window.clearTimeout(timer)
   }, [sessionSearch])
 
   // Fetch session list with SWR cache + 202 building retry
   useEffect(() => {
+    const effectiveScope = nexusMode ? 'all' : sessionScope
+    // Only hide Antigravity subagents in top-level conversation mode (they fold under parents there!);
+    // in 'internal' or 'all' mode, expose them directly so zero sessions are unreachable!
+    const excludeAgSubagents = nexusMode ? true : effectiveScope === 'conversation'
+    const effectiveModel = nexusMode ? '' : dashboardModel
+
     const filterKey = JSON.stringify([
+      nexusMode,
       sessionStart,
       sessionEnd,
-      sessionAgent,
-      sessionScope,
+      effectiveAgent,
+      effectiveModel,
+      effectiveScope,
+      excludeAgSubagents,
+      nexusSourceFilter,
       sessionQuery,
       sessionSearchIn,
       sessionSort,
@@ -202,7 +325,6 @@ export function SessionExplorerSection({
       filtersRef.current = filterKey
       setPreparing(null)
       setError('')
-      setSelected(null)
       if (sessionOffset !== 0) {
         setSessionOffset(0)
         return
@@ -221,8 +343,9 @@ export function SessionExplorerSection({
       day: sessionStart,
       through: sessionEnd,
       tz: DEFAULT_TZ,
-      session_scope: sessionScope,
-      exclude_antigravity_subagents: 'true',
+      session_scope: effectiveScope,
+      exclude_antigravity_subagents: String(excludeAgSubagents),
+      exclude_nexus: nexusMode ? 'false' : 'true',
       search_in: sessionSearchIn,
       sort: sessionSort,
       min_text: String(sessionMinText),
@@ -231,7 +354,9 @@ export function SessionExplorerSection({
       limit: '100',
       offset: String(sessionOffset),
     })
-    if (sessionAgent) params.set('agent', sessionAgent)
+    if (effectiveAgent) params.set('agent', effectiveAgent)
+    if (effectiveModel) params.set('model', effectiveModel)
+    if (nexusMode && nexusSourceFilter) params.set('session_source', nexusSourceFilter)
     if (sessionQuery) params.set('q', sessionQuery)
     if (deviceId) params.set('device_id', deviceId)
 
@@ -312,10 +437,13 @@ export function SessionExplorerSection({
     }
   }, [
     csrf,
+    nexusMode,
     sessionStart,
     sessionEnd,
-    sessionAgent,
+    effectiveAgent,
+    dashboardModel,
     sessionScope,
+    nexusSourceFilter,
     sessionQuery,
     sessionSearchIn,
     sessionSort,
@@ -326,46 +454,46 @@ export function SessionExplorerSection({
     sessionOffset,
     tick,
     invalidRange,
+    onCountChange,
   ])
 
-  // Auto-select jumped session or first session on desktop
-  useEffect(() => {
-    if (!browser?.sessions.length) return
-    if (pendingSelect?.native_id) {
-      const hit = browser.sessions.find(
-        row =>
-          row.agent === pendingSelect.agent &&
-          row.native_id === pendingSelect.native_id &&
-          (!pendingSelect.device_id || row.device_id === pendingSelect.device_id),
-      )
-      if (hit) {
-        setSelected(hit)
-        setInspectorTab('requests')
-        setPendingSelect(null)
-        return
-      }
-      setPendingSelect(null)
-    }
-    if (window.matchMedia('(max-width: 920px)').matches) return
-    setSelected(
-      current =>
-        browser.sessions.find(
-          row =>
-            row.device_id === current?.device_id &&
-            row.agent === current?.agent &&
-            row.native_id === current?.native_id,
-        ) || browser.sessions[0],
+  const displayedSessions = useMemo(() => {
+    const base = browser?.sessions || []
+    if (!pinnedSession) return base
+    const exists = base.some(
+      r =>
+        r.device_id === pinnedSession.device_id &&
+        r.agent === pinnedSession.agent &&
+        r.native_id === pinnedSession.native_id,
     )
-  }, [browser, pendingSelect])
+    return exists ? base : [pinnedSession, ...base]
+  }, [browser?.sessions, pinnedSession])
 
-  // Fetch conversation (SWR cached for instant session revisit)
+  // Auto-select first session on desktop when nothing is selected
+  useEffect(() => {
+    if (!displayedSessions.length) return
+    if (window.matchMedia('(max-width: 920px)').matches) return
+    setSelected(current => {
+      if (current) {
+        const hit = displayedSessions.find(
+          r =>
+            r.device_id === current.device_id &&
+            r.agent === current.agent &&
+            r.native_id === current.native_id,
+        )
+        if (hit) return hit
+        return current
+      }
+      return displayedSessions[0]
+    })
+  }, [displayedSessions])
+
+  // Fetch full-lifecycle conversation (unclipped by dashboard range so Turn #1 is never lost!)
   useEffect(() => {
     if (!selected) return
     const params = new URLSearchParams({
-      day: sessionStart,
-      through: sessionEnd,
       tz: DEFAULT_TZ,
-      view: convView,
+      view: backendConvView,
       offset: String(convOffset),
       limit: '100',
       device_id: selected.device_id,
@@ -401,9 +529,68 @@ export function SessionExplorerSection({
       cancelled = true
       controller.abort()
     }
-  }, [selected, convOffset, convView, sessionStart, sessionEnd, tick])
+  }, [selected, convOffset, backendConvView, tick])
 
-  // Fetch inspector (files & sources, SWR cached)
+  // Fetch Conversation Turn Outline & Parent/Subagent links
+  useEffect(() => {
+    if (!selected) {
+      setOutline(null)
+      return
+    }
+    const params = new URLSearchParams({
+      tz: DEFAULT_TZ,
+      view: backendConvView,
+      device_id: selected.device_id,
+    })
+    const url = `/v1/mvp/activity/sessions/${selected.agent}/${encodeURIComponent(selected.native_id)}/outline?${params}`
+    const cacheVersion = String(tick)
+    const cached = swrCache.get<ConversationOutline>(url)
+    if (cached) {
+      setOutline(cached.data)
+      if (swrCache.isFresh(cached, cacheVersion, 60_000)) return
+    } else {
+      setOutline(null)
+    }
+
+    let cancelled = false
+    const ctrl = new AbortController()
+    get<ConversationOutline>(url, ctrl.signal)
+      .then(res => {
+        if (!cancelled) {
+          swrCache.set(url, res, cacheVersion)
+          setOutline(res)
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+      ctrl.abort()
+    }
+  }, [selected, backendConvView, tick])
+
+  // Scroll to target message after Turn Outline jump
+  useEffect(() => {
+    if (!scrollToMsgId || !conversation || !msgContainerRef.current) return
+    const targetEl = msgContainerRef.current.querySelector<HTMLElement>(
+      `[data-msg-id="${CSS.escape(scrollToMsgId)}"]`,
+    )
+    if (targetEl) {
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      setScrollToMsgId(null)
+    }
+  }, [scrollToMsgId, conversation])
+
+  // Auto-scroll to first search highlight when activeHighlight changes
+  useEffect(() => {
+    if (!activeHighlight || !conversation || !msgContainerRef.current) return
+    const marks = msgContainerRef.current.querySelectorAll<HTMLElement>('mark.awbSearchMark')
+    setHitCursor(0)
+    if (marks.length > 0) {
+      marks[0].scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }
+  }, [activeHighlight, conversation])
+
+  // Fetch inspector (files & sources)
   useEffect(() => {
     if (!selected) {
       setInspector(null)
@@ -442,7 +629,7 @@ export function SessionExplorerSection({
     }
   }, [selected, tick])
 
-  // Lazy-fetch per-request Token breakdown when Requests tab is active (SWR cached)
+  // Lazy-fetch per-request Token breakdown when Requests tab is active
   useEffect(() => {
     if (!selected || inspectorTab !== 'requests') return
 
@@ -504,10 +691,25 @@ export function SessionExplorerSection({
     }
   }, [selected, inspectorTab, reqScope, sessionStart, sessionEnd, tick])
 
-  const agentTabs = useMemo(
-    () => orderedAgents([...dashboardAgents, ...Object.keys(browser?.counts || {})]),
-    [dashboardAgents, browser?.counts],
-  )
+  const turnByMsgId = useMemo(() => {
+    const map = new Map<string, ConversationTurnMeta>()
+    for (const t of outline?.turns || []) {
+      if (t.message_id) map.set(t.message_id, t)
+    }
+    return map
+  }, [outline])
+
+  const trajectoryBlocks = useMemo<TrajectoryBlock[]>(() => {
+    const items = conversation?.items || []
+    if (readerMode !== 'trajectory') {
+      return items.map(msg => ({
+        kind: 'message',
+        msg,
+        turnMeta: turnByMsgId.get(msg.id),
+      }))
+    }
+    return buildTrajectoryBlocks(items, turnByMsgId)
+  }, [conversation?.items, readerMode, turnByMsgId])
 
   const requestSummary = useMemo(() => {
     const items = reqData?.items || []
@@ -535,22 +737,32 @@ export function SessionExplorerSection({
     }
   }, [reqData])
 
-  function chooseRange(days: number) {
-    setSessionStart(shiftDay(today(), 1 - days))
-    setSessionEnd(today())
-    setSelected(null)
-  }
-
-  function syncWithDashboard() {
-    setSessionStart(dashboardStart)
-    setSessionEnd(dashboardEnd)
-    setSelected(null)
-  }
-
   function openSession(row: DaySession) {
     setSelected(row)
     setConvOffset(0)
+    setExpandedCapsules({})
     setFolderStatus('')
+  }
+
+  function openSubagentChild(child: SubagentChild) {
+    selectByIdentity(child.agent, child.native_id, child.device_id, 'conversation')
+  }
+
+  function jumpToTurn(turn: ConversationTurnMeta) {
+    const targetPageOffset = Math.floor(turn.view_index / 100) * 100
+    if (targetPageOffset !== convOffset) {
+      setConvOffset(targetPageOffset)
+    }
+    setScrollToMsgId(turn.message_id)
+  }
+
+  function stepSearchHit(delta: number) {
+    if (!msgContainerRef.current) return
+    const marks = msgContainerRef.current.querySelectorAll<HTMLElement>('mark.awbSearchMark')
+    if (!marks.length) return
+    const next = (hitCursor + delta + marks.length) % marks.length
+    setHitCursor(next)
+    marks[next].scrollIntoView({ behavior: 'smooth', block: 'center' })
   }
 
   async function revealFolder(
@@ -590,139 +802,70 @@ export function SessionExplorerSection({
     sessionHasFiles
 
   const isLocalDevice = selected?.device_id === archiveStatus?.local_device_id
+  const activeSubagents = outline?.subagents?.length
+    ? outline.subagents
+    : selected?.subagents || []
 
   return (
     <div className="awbStack">
-      <section className="awbCard awbSessionShell" aria-label="会话浏览器与深度检查器">
-        <div className="awbCardHead">
-          <div>
-            <h2>会话浏览器与深度检查器</h2>
-            <p>
-              默认展示顶层对话（含来源未明历史记录）；Antigravity 子代理 / 蜂群内部会话已自动从会话列表隐藏，但其 Token、用时与成本仍全量计入统计。按日期检索该时段内有活动的会话，点击右侧查看对话、逐请求 Token 与文件证据
-            </p>
-          </div>
-          <span className="awbPillStatic tnum">
-            {browser ? `共 ${fmt(browser.session_count)} 条会话` : loading ? '读取中…' : '待读取'}
-          </span>
-        </div>
-
-        {/* Clean Session Toolbar */}
+      <section
+        className={`awbCard awbSessionShell${embedded ? ' is-embedded' : ''}`}
+        aria-label={nexusMode ? 'Nexus 原始 CLI 会话归档' : '对话回溯工作台'}
+      >
+        {/* Compact Single-Card Workbench Toolbar (Inherits Global Date & Platform!) */}
         <div className="awbSessionToolbar">
           <div className="awbToolbarRow">
-            <div className="awbRangePresets" role="group" aria-label="会话快捷日期">
-              {[1, 7, 30].map(n => {
-                const active =
-                  sessionStart === shiftDay(today(), 1 - n) && sessionEnd === today()
-                return (
+            {nexusMode ? (
+              <div className="awbAgentPills" role="group" aria-label="按 Nexus CLI 来源筛选">
+                {(
+                  [
+                    ['', '全部 CLI 记录'],
+                    ['nexus_task', '任务执行 CLI'],
+                    ['nexus_brain', '后台大脑 CLI'],
+                  ] as const
+                ).map(([srcKey, srcLabel]) => {
+                  const active = nexusSourceFilter === srcKey
+                  return (
+                    <button
+                      key={srcKey || 'all'}
+                      type="button"
+                      className={`awbPill${active ? ' is-active' : ''}`}
+                      aria-pressed={active}
+                      onClick={() => {
+                        setNexusSourceFilter(srcKey)
+                        setSelected(null)
+                      }}
+                    >
+                      <span>{srcLabel}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            ) : (
+              <div className="awbSegmented" role="group" aria-label="会话层级筛选">
+                {(
+                  [
+                    ['conversation', '顶层对话（含折叠子代理）'],
+                    ['internal', '后台与子代理'],
+                    ['all', '全部平铺'],
+                  ] as const
+                ).map(([key, label]) => (
                   <button
-                    key={n}
+                    key={key}
                     type="button"
-                    className={active ? 'is-active' : ''}
-                    aria-pressed={active}
-                    onClick={() => chooseRange(n)}
-                  >
-                    {n === 1 ? '今天' : `近 ${n} 天`}
-                  </button>
-                )
-              })}
-            </div>
-
-            <button
-              type="button"
-              className={`awbBtnSync${isSyncedWithDashboard ? ' is-synced' : ''}`}
-              onClick={syncWithDashboard}
-              title={`将列表日期同步为看板范围（${dashboardStart} 至 ${dashboardEnd}）`}
-            >
-              {isSyncedWithDashboard ? '✓ 已同步看板日期' : '同步看板日期'}
-            </button>
-
-            <div className="awbDateInputs">
-              <input
-                type="date"
-                aria-label="会话开始日期"
-                value={sessionStart}
-                onChange={e => {
-                  setSessionStart(e.target.value)
-                  setSelected(null)
-                }}
-              />
-              <span aria-hidden="true">–</span>
-              <input
-                type="date"
-                aria-label="会话结束日期"
-                value={sessionEnd}
-                onChange={e => {
-                  setSessionEnd(e.target.value)
-                  setSelected(null)
-                }}
-              />
-            </div>
-
-            <div className="awbSegmented" role="group" aria-label="会话记录类型">
-              {(
-                [
-                  ['conversation', '顶层对话'],
-                  ['internal', '后台子任务'],
-                  ['all', '全部'],
-                ] as const
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  className={sessionScope === key ? 'is-active' : ''}
-                  aria-pressed={sessionScope === key}
-                  onClick={() => {
-                    setSessionScope(key)
-                    setSelected(null)
-                  }}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="awbToolbarRow">
-            <div className="awbAgentPills" role="group" aria-label="按平台筛选会话">
-              <button
-                type="button"
-                className={`awbPill${sessionAgent === '' ? ' is-active' : ''}`}
-                aria-pressed={sessionAgent === ''}
-                onClick={() => {
-                  setSessionAgent('')
-                  setSelected(null)
-                }}
-              >
-                <span>全部</span>
-                {browser && <em className="tnum">{fmt(browser.session_count)}</em>}
-              </button>
-              {agentTabs.map(id => {
-                const meta = getAgentMeta(id)
-                const active = sessionAgent === id
-                const cnt = browser?.counts?.[id]
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    className={`awbPill${active ? ' is-active' : ''}`}
-                    aria-pressed={active}
+                    className={sessionScope === key ? 'is-active' : ''}
+                    aria-pressed={sessionScope === key}
                     onClick={() => {
-                      setSessionAgent(active ? '' : id)
+                      setSessionScope(key)
+                      setPinnedSession(null)
                       setSelected(null)
                     }}
-                    style={
-                      active
-                        ? { background: meta.soft, color: meta.ink, borderColor: meta.border }
-                        : undefined
-                    }
                   >
-                    <i className="awbAgentDot" style={{ background: meta.color }} />
-                    <span>{meta.label}</span>
-                    {cnt !== undefined && <em className="tnum">{fmt(cnt)}</em>}
+                    {label}
                   </button>
-                )
-              })}
-            </div>
+                ))}
+              </div>
+            )}
 
             <div className="awbSearchBox">
               <input
@@ -731,9 +874,9 @@ export function SessionExplorerSection({
                 maxLength={120}
                 onChange={e => {
                   setSessionSearch(e.target.value)
-                  setSelected(null)
+                  setPinnedSession(null)
                 }}
-                placeholder="搜索会话标题、对话正文或文件路径…"
+                placeholder="筛选标题、正文或文件路径（全历史 ⌘K）…"
                 aria-label="搜索会话"
               />
               <select
@@ -747,6 +890,14 @@ export function SessionExplorerSection({
                 <option value="file">仅文件</option>
               </select>
             </div>
+
+            <span className="awbPillStatic tnum">
+              {browser
+                ? `共 ${fmt(browser.session_count)} 条`
+                : loading
+                  ? '读取中…'
+                  : '待读取'}
+            </span>
           </div>
 
           <div className="awbToolbarRow awbToolbarSub">
@@ -754,9 +905,9 @@ export function SessionExplorerSection({
               {(
                 [
                   ['recent', '最近活动'],
-                  ['text_desc', '文字最多'],
+                  ['tokens_desc', 'Token 最多'],
                   ['duration_desc', '用时最长'],
-                  ['storage_desc', '记录最大'],
+                  ['text_desc', '文字最多'],
                   ['files_desc', '文件最多'],
                 ] as const
               ).map(([key, label]) => (
@@ -772,83 +923,109 @@ export function SessionExplorerSection({
               ))}
             </div>
 
-            <details className="awbAdvDetails">
-              <summary>
-                高级筛选与排序
-                {hasAdvancedFilters && <span className="awbTag is-info">已启用</span>}
-              </summary>
-              <div className="awbAdvPanel">
-                <label>
-                  <span>完整排序</span>
-                  <select
-                    value={sessionSort}
-                    onChange={e => setSessionSort(e.target.value)}
+            <div className="awbToolbarSubRight">
+              <details className="awbAdvDetails">
+                <summary>
+                  高级筛选
+                  {hasAdvancedFilters && <span className="awbTag is-info">已启用</span>}
+                </summary>
+                <div className="awbAdvPanel">
+                  <label>
+                    <span>完整排序</span>
+                    <select
+                      value={sessionSort}
+                      onChange={e => setSessionSort(e.target.value)}
+                    >
+                      <option value="recent">最近活动</option>
+                      <option value="oldest">最早活动</option>
+                      <option value="tokens_desc">Token 最多</option>
+                      <option value="tokens_asc">Token 最少</option>
+                      <option value="duration_desc">用时最长</option>
+                      <option value="duration_asc">用时最短</option>
+                      <option value="text_desc">文字最多</option>
+                      <option value="messages_desc">消息最多</option>
+                      <option value="files_desc">涉及文件最多</option>
+                      <option value="storage_desc">记录体积最大</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>最少字数</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step={1000}
+                      value={sessionMinText}
+                      onChange={e => setSessionMinText(Math.max(0, Number(e.target.value) || 0))}
+                    />
+                  </label>
+                  <label>
+                    <span>最少用时(分)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step={10}
+                      value={sessionMinDuration}
+                      onChange={e =>
+                        setSessionMinDuration(Math.max(0, Number(e.target.value) || 0))
+                      }
+                    />
+                  </label>
+                  <label className="awbCheckboxLabel">
+                    <input
+                      type="checkbox"
+                      checked={sessionHasFiles}
+                      onChange={e => setSessionHasFiles(e.target.checked)}
+                    />
+                    <span>仅看含确认文件</span>
+                  </label>
+                  <button
+                    type="button"
+                    className="awbBtnGhost"
+                    onClick={() => {
+                      setSessionSearch('')
+                      setHighlightOverride('')
+                      setSessionSearchIn('all')
+                      setSessionSort('recent')
+                      setSessionMinText(0)
+                      setSessionMinDuration(0)
+                      setSessionHasFiles(false)
+                    }}
                   >
-                    <option value="recent">最近活动</option>
-                    <option value="oldest">最早活动</option>
-                    <option value="text_desc">文字最多</option>
-                    <option value="text_asc">文字最少</option>
-                    <option value="duration_desc">用时最长</option>
-                    <option value="duration_asc">用时最短</option>
-                    <option value="storage_desc">记录最大</option>
-                    <option value="storage_asc">记录最小</option>
-                    <option value="messages_desc">消息最多</option>
-                    <option value="messages_asc">消息最少</option>
-                    <option value="files_desc">涉及文件最多</option>
-                  </select>
-                </label>
-                <label>
-                  <span>最少字数</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step={1000}
-                    value={sessionMinText}
-                    onChange={e => setSessionMinText(Math.max(0, Number(e.target.value) || 0))}
-                  />
-                </label>
-                <label>
-                  <span>最少用时(分)</span>
-                  <input
-                    type="number"
-                    min={0}
-                    step={10}
-                    value={sessionMinDuration}
-                    onChange={e =>
-                      setSessionMinDuration(Math.max(0, Number(e.target.value) || 0))
-                    }
-                  />
-                </label>
-                <label className="awbCheckboxLabel">
-                  <input
-                    type="checkbox"
-                    checked={sessionHasFiles}
-                    onChange={e => setSessionHasFiles(e.target.checked)}
-                  />
-                  <span>仅看含确认文件</span>
-                </label>
-                <button
-                  type="button"
-                  className="awbBtnGhost"
-                  onClick={() => {
-                    setSessionSearch('')
-                    setSessionSearchIn('all')
-                    setSessionSort('recent')
-                    setSessionMinText(0)
-                    setSessionMinDuration(0)
-                    setSessionHasFiles(false)
-                  }}
-                >
-                  重置筛选
-                </button>
-              </div>
-            </details>
+                    重置
+                  </button>
+                </div>
+              </details>
+
+              {browser && browser.session_count > 100 && (
+                <div className="awbPagerBtns tnum">
+                  <span className="awbMutedText">
+                    {sessionOffset + 1}–{Math.min(sessionOffset + 100, browser.session_count)}
+                  </span>
+                  <button
+                    type="button"
+                    className="awbBtnSecondary awbBtnSm"
+                    disabled={loading || sessionOffset === 0}
+                    onClick={() => setSessionOffset(o => Math.max(0, o - 100))}
+                  >
+                    上一页
+                  </button>
+                  <button
+                    type="button"
+                    className="awbBtnSecondary awbBtnSm"
+                    disabled={loading || sessionOffset + 100 >= browser.session_count}
+                    onClick={() => setSessionOffset(o => o + 100)}
+                  >
+                    下一页
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
         {invalidRange && (
           <div className="awbCallout is-err" role="alert">
-            会话开始日期不能晚于结束日期。
+            开始日期不能晚于结束日期。
           </div>
         )}
         {error && (
@@ -857,13 +1034,11 @@ export function SessionExplorerSection({
           </div>
         )}
 
-        {/* 202 Building Progress Bar */}
         {preparing && (
           <div className="awbProgressBanner" role="status">
             <div className="awbProgressHead tnum">
               <span>
-                正在构建会话索引：{fmt(preparing.done)} / {fmt(preparing.total)} 项（页面可见时每 2
-                秒自动重试）
+                正在构建会话索引：{fmt(preparing.done)} / {fmt(preparing.total)} 项（每 2 秒自动续读）
               </span>
               <b>
                 {preparing.total > 0
@@ -883,159 +1058,233 @@ export function SessionExplorerSection({
                 }}
               />
             </div>
-            {preparing.error && <small className="awbMetaWarn">{preparing.error}</small>}
           </div>
         )}
 
-        {/* Pagination Strip */}
-        <div className="awbPaginationBar tnum">
-          <span className="awbMutedText">
-            {sessionStart === sessionEnd ? sessionStart : `${sessionStart} 至 ${sessionEnd}`} ·{' '}
-            {sessionAgent ? getAgentMeta(sessionAgent).label : '全部平台'} ·{' '}
-            {browser
-              ? `第 ${fmt(browser.sessions.length ? sessionOffset + 1 : 0)}–${fmt(
-                  Math.min(sessionOffset + browser.sessions.length, browser.session_count),
-                )} / 共 ${fmt(browser.session_count)} 条`
-              : loading
-                ? '读取中…'
-                : '暂无结果'}
-          </span>
-          <div className="awbPagerBtns">
-            <button
-              type="button"
-              className="awbBtnSecondary"
-              disabled={loading || invalidRange || sessionOffset === 0}
-              onClick={() => setSessionOffset(o => Math.max(0, o - 100))}
-            >
-              上一页
-            </button>
-            <button
-              type="button"
-              className="awbBtnSecondary"
-              disabled={
-                loading ||
-                invalidRange ||
-                !browser ||
-                sessionOffset + 100 >= browser.session_count
-              }
-              onClick={() => setSessionOffset(o => o + 100)}
-            >
-              下一页
-            </button>
-          </div>
-        </div>
+        {/* Viewport-Locked Master-Detail Split View */}
+        <div
+          className={`awbMasterDetail awbWorkbenchSplit${
+            selected ? ' has-selection' : ''
+          }${focusReader ? ' is-focus-reader' : ''}`}
+        >
+          {/* Left: Session List with Parent ↳ Subagent Folding Tree */}
+          {!focusReader && (
+            <div className="awbSessionList" aria-label="会话列表">
+              {loading && !browser && !preparing && (
+                <div className="awbEmptyState">正在读取所选时段的对话列表…</div>
+              )}
 
-        {/* Master-Detail Split View */}
-        <div className={`awbMasterDetail${selected ? ' has-selection' : ''}`}>
-          {/* Left: Session List */}
-          <div className="awbSessionList" aria-label="会话列表">
-            {loading && !browser && !preparing && (
-              <div className="awbEmptyState">正在读取所选时段的会话列表…</div>
-            )}
-            {browser?.sessions.map(row => {
-              const meta = getAgentMeta(row.agent)
-              const isSelected =
-                selected?.device_id === row.device_id &&
-                selected?.agent === row.agent &&
-                selected?.native_id === row.native_id
-              const devName = friendlyDeviceName(row.device_name)
-              const tok = row.session_total_tokens
-              const partial = row.session_tokens_partial
-              const tokTooltip =
-                tok == null
-                  ? '没有可计入的会话用量记录'
-                  : partial
-                    ? '仅显示可确认的累计用量，部分记录无法计入'
-                    : '整条会话已归档累计用量（含输入、缓存与输出），不随列表日期截断'
-              return (
-                <article
-                  key={`${row.device_id}:${row.agent}:${row.native_id}`}
-                  className={`awbSessionCard${isSelected ? ' is-selected' : ''}`}
-                  onClick={() => openSession(row)}
-                >
-                  <div className="awbSessionCardTop">
-                    <span
-                      className="awbAgentChip"
-                      style={{ background: meta.soft, color: meta.ink }}
+              {displayedSessions.map(row => {
+                const meta = getAgentMeta(row.agent)
+                const rowKey = `${row.device_id}:${row.agent}:${row.native_id}`
+                const isSelected =
+                  selected?.device_id === row.device_id &&
+                  selected?.agent === row.agent &&
+                  selected?.native_id === row.native_id
+                const isPinned =
+                  pinnedSession?.device_id === row.device_id &&
+                  pinnedSession?.agent === row.agent &&
+                  pinnedSession?.native_id === row.native_id &&
+                  !browser?.sessions.some(
+                    b =>
+                      b.device_id === row.device_id &&
+                      b.agent === row.agent &&
+                      b.native_id === row.native_id,
+                  )
+                const devName = friendlyDeviceName(row.device_name)
+                const tok = row.session_total_tokens
+                const partial = row.session_tokens_partial
+                const subCount = row.subagent_count || 0
+                const subOpen = !!expandedParents[rowKey]
+
+                return (
+                  <div key={rowKey} className="awbSessionTreeGroup">
+                    <article
+                      className={`awbSessionCard${isSelected ? ' is-selected' : ''}`}
+                      onClick={() => openSession(row)}
                     >
-                      <i style={{ background: meta.color }} />
-                      {meta.label}
-                    </span>
-                    <span className="awbMetaChip" title={row.device_name || undefined}>
-                      {devName}
-                    </span>
-                    {row.session_source && (
-                      <span className="awbMetaChip">{row.session_source}</span>
+                      <div className="awbSessionCardTop">
+                        {isPinned && <span className="awbTag is-info">跨期定位</span>}
+                        {nexusMode ? (
+                          <span
+                            className={`awbAgentChip ${
+                              row.session_source === 'nexus_task'
+                                ? 'awbNexusChipTask'
+                                : 'awbNexusChipBrain'
+                            }`}
+                          >
+                            <i
+                              style={{
+                                background:
+                                  row.session_source === 'nexus_task'
+                                    ? 'var(--ok-fg)'
+                                    : 'var(--agent-nexus)',
+                              }}
+                            />
+                            {row.session_source === 'nexus_task'
+                              ? '任务执行'
+                              : row.session_source === 'nexus_brain'
+                                ? '后台大脑'
+                                : 'Nexus CLI'}
+                          </span>
+                        ) : (
+                          <span
+                            className="awbAgentChip"
+                            style={{ background: meta.soft, color: meta.ink }}
+                          >
+                            <i style={{ background: meta.color }} />
+                            {meta.label}
+                          </span>
+                        )}
+                        <span className="awbMetaChip">{devName}</span>
+                        {row.parent_session_id && (
+                          <span className="awbMetaChip">子代理</span>
+                        )}
+                        <span className="awbCardTime tnum" title={formatDateTime(row.last_at)}>
+                          {formatRelative(row.last_at)}
+                        </span>
+                      </div>
+
+                      <h4 className="awbSessionCardTitle" title={row.title}>
+                        <HighlightText text={row.title} highlight={activeHighlight} />
+                      </h4>
+
+                      <p className="awbSessionCardPreview">
+                        <HighlightText
+                          text={
+                            row.match
+                              ? `[${row.match.type}] ${row.match.excerpt}`
+                              : row.preview || '点击查看完整对话与逐轮执行轨迹'
+                          }
+                          highlight={activeHighlight}
+                        />
+                      </p>
+
+                      <div className="awbSessionCardFoot tnum">
+                        <span className={`awbTokenPill${tok == null ? ' is-missing' : ''}`}>
+                          {tok == null
+                            ? 'Token 暂无'
+                            : `${partial ? '≥ ' : ''}${fmtCompact(tok)} Tok`}
+                        </span>
+                        {row.messages > 0 && <span>{fmt(row.messages)} 消息</span>}
+                        {row.agent_ms > 0 && <span>{formatDurationCompact(row.agent_ms)}</span>}
+                        {row.file_count > 0 && <span>{fmt(row.file_count)} 文件</span>}
+
+                        {subCount > 0 && (
+                          <button
+                            type="button"
+                            className={`awbSubagentTreeBtn${subOpen ? ' is-open' : ''}`}
+                            onClick={e => {
+                              e.stopPropagation()
+                              setExpandedParents(prev => ({
+                                ...prev,
+                                [rowKey]: !prev[rowKey],
+                              }))
+                            }}
+                            title="展开或收起该对话派生的子代理会话"
+                          >
+                            <span>
+                              {subOpen ? '▾' : '▸'} {subCount} 子代理
+                              {row.subagent_total_tokens != null
+                                ? ` · ${fmtCompact(row.subagent_total_tokens)}`
+                                : ''}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    </article>
+
+                    {subCount > 0 && subOpen && row.subagents && (
+                      <div className="awbSubagentChildrenList" role="group" aria-label="派生子代理列表">
+                        {row.subagents.map(child => {
+                          const childSelected =
+                            selected?.device_id === child.device_id &&
+                            selected?.agent === child.agent &&
+                            selected?.native_id === child.native_id
+                          return (
+                            <button
+                              key={`${child.device_id}:${child.agent}:${child.native_id}`}
+                              type="button"
+                              className={`awbSubagentChildRow${childSelected ? ' is-selected' : ''}`}
+                              onClick={() => openSubagentChild(child)}
+                            >
+                              <span className="awbSubagentBranch" aria-hidden="true">
+                                ↳
+                              </span>
+                              <span className="awbSubagentChildTitle" title={child.title}>
+                                {child.title}
+                              </span>
+                              {child.session_total_tokens != null && (
+                                <em className="awbTokenPill tnum">
+                                  {fmtCompact(child.session_total_tokens)}
+                                </em>
+                              )}
+                            </button>
+                          )
+                        })}
+                      </div>
                     )}
-                    <span className="awbCardTime tnum" title={formatDateTime(row.last_at)}>
-                      {formatRelative(row.last_at)}
-                    </span>
                   </div>
+                )
+              })}
 
-                  <h4 className="awbSessionCardTitle" title={row.title}>
-                    <HighlightText text={row.title} highlight={sessionQuery} />
-                  </h4>
+              {browser && !loading && displayedSessions.length === 0 && (
+                <div className="awbEmptyState">
+                  所选区间内没有匹配的会话。可点击顶部日期条切至「全历史」或按 <kbd className="awbKbd">⌘K</kbd> 跨全历史检索。
+                </div>
+              )}
+            </div>
+          )}
 
-                  <p className="awbSessionCardPreview">
-                    <HighlightText
-                      text={
-                        row.match
-                          ? `[${row.match.type}] ${row.match.excerpt}`
-                          : row.preview || '点击查看会话对话与逐请求明细'
-                      }
-                      highlight={sessionQuery}
-                    />
-                  </p>
-
-                  <div className="awbSessionCardFoot tnum">
-                    <span
-                      className={`awbTokenPill${tok == null ? ' is-missing' : ''}`}
-                      title={tokTooltip}
-                    >
-                      {tok == null ? 'Token 暂无' : `${partial ? '≥ ' : ''}${fmtCompact(tok)} Tok`}
-                    </span>
-                    <span>{fmt(row.messages)} 消息</span>
-                    <span>{formatDuration(row.agent_ms)}</span>
-                    <span
-                      title={
-                        row.storage_kind === 'payload'
-                          ? '消息与工具字段大小（估算，非数据库占用）'
-                          : '原始会话记录磁盘大小'
-                      }
-                    >
-                      {row.storage_kind === 'payload' ? '内容约 ' : '记录 '}
-                      {row.storage_bytes === null ? '未知' : formatBytes(row.storage_bytes)}
-                    </span>
-                    {row.file_count > 0 && <span>{fmt(row.file_count)} 文件</span>}
-                  </div>
-                </article>
-              )
-            })}
-
-            {browser && !loading && browser.sessions.length === 0 && (
-              <div className="awbEmptyState">
-                没有匹配的会话。可点击“同步看板日期”、扩大日期范围或清空筛选条件。
-              </div>
-            )}
-          </div>
-
-          {/* Right: 3-Tab Deep Inspector */}
-          <div className="awbInspectorPane" aria-label="会话深度检查器">
+          {/* Right: Agent-Native Trajectory Reader & Deep Inspector */}
+          <div className="awbInspectorPane" aria-label="对话轨迹深度阅读器">
             {!selected ? (
               <div className="awbInspectorEmpty">
-                <strong>选择左侧任意会话</strong>
-                <p>查看完整对话记录、逐请求 Token 消耗明细，以及关联文件与原始存储路径。</p>
+                <strong>选择左侧任意对话开始回溯</strong>
+                <p>查看结构化对话记录、折叠工具轨迹、提问目录锚点、逐请求 Token 明细与关联文件。</p>
               </div>
             ) : (
               <>
                 <div className="awbInspectorHead">
-                  <button
-                    type="button"
-                    className="awbMobileBack"
-                    onClick={() => setSelected(null)}
-                  >
-                    ← 返回会话列表
-                  </button>
+                  <div className="awbInspectorTopActions">
+                    <button
+                      type="button"
+                      className="awbMobileBack"
+                      onClick={() => setSelected(null)}
+                    >
+                      ← 返回会话列表
+                    </button>
+
+                    {outline?.parent_session && (
+                      <button
+                        type="button"
+                        className="awbParentJumpBar"
+                        onClick={() =>
+                          selectByIdentity(
+                            outline.parent_session!.agent,
+                            outline.parent_session!.native_id,
+                            outline.parent_session!.device_id,
+                            'conversation',
+                          )
+                        }
+                      >
+                        <span>↑ 当前为子代理执行 · 返回父对话：</span>
+                        <strong>{outline.parent_session.title}</strong>
+                      </button>
+                    )}
+
+                    <div className="awbInspectorRightBtns">
+                      <button
+                        type="button"
+                        className={`awbBtnGhost awbBtnSm${focusReader ? ' is-active' : ''}`}
+                        onClick={() => setFocusReader(v => !v)}
+                        title="隐藏左侧列表，开启全宽沉浸阅读"
+                      >
+                        {focusReader ? '退出宽屏' : '⤢ 沉浸宽屏'}
+                      </button>
+                    </div>
+                  </div>
+
                   <div className="awbInspectorTitleBlock">
                     <div className="awbInspectorMetaRow">
                       <span
@@ -1053,13 +1302,13 @@ export function SessionExplorerSection({
                       </span>
                       <span className="awbMetaChip">
                         {selected.session_kind === 'internal'
-                          ? '后台执行'
+                          ? '后台 / 子代理'
                           : selected.session_kind === 'interactive'
                             ? '顶层对话'
-                            : '来源未明'}
+                            : '历史记录'}
                       </span>
                       <span className="awbMutedText tnum">
-                        {formatDateTime(selected.last_at)}
+                        {formatDateTime(selected.first_at)} — {formatTimeShort(selected.last_at)}
                       </span>
                     </div>
                     <h3>{selected.title}</h3>
@@ -1075,20 +1324,46 @@ export function SessionExplorerSection({
                       </strong>
                     </div>
                     <div>
-                      <small>提问 / 消息</small>
+                      <small>提问轮次 / 消息</small>
                       <strong>
-                        {fmt(selected.user_turns)} / {fmt(selected.messages)}
+                        {fmt(outline?.turn_count ?? selected.user_turns)} /{' '}
+                        {fmt(outline?.total_messages_full ?? selected.messages)}
                       </strong>
                     </div>
                     <div>
-                      <small>Agent 用时</small>
+                      <small>累计执行用时</small>
                       <strong>{formatDuration(selected.agent_ms)}</strong>
                     </div>
                     <div>
-                      <small>确认文件</small>
-                      <strong>{inspector ? fmt(inspector.unique_file_count) : '…'}</strong>
+                      <small>确认文件 / 子代理</small>
+                      <strong>
+                        {inspector ? fmt(inspector.unique_file_count) : fmt(selected.file_count)}
+                        {activeSubagents.length > 0 ? ` · ${activeSubagents.length} 子代理` : ''}
+                      </strong>
                     </div>
                   </div>
+
+                  {activeSubagents.length > 0 && (
+                    <div className="awbInlineSubagentStrip">
+                      <span className="awbMutedText">派生子代理：</span>
+                      <div className="awbInlineSubagentChips">
+                        {activeSubagents.slice(0, 8).map(ch => (
+                          <button
+                            key={ch.native_id}
+                            type="button"
+                            className="awbSubagentBadgeBtn"
+                            onClick={() => openSubagentChild(ch)}
+                            title={`跳转回溯子代理：${ch.title}`}
+                          >
+                            <span>↳ {ch.title.slice(0, 26)}</span>
+                            {ch.session_total_tokens != null && (
+                              <b className="tnum">{fmtCompact(ch.session_total_tokens)}</b>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* 3 Inspector Tabs */}
@@ -1100,7 +1375,8 @@ export function SessionExplorerSection({
                     className={inspectorTab === 'conversation' ? 'is-active' : ''}
                     onClick={() => setInspectorTab('conversation')}
                   >
-                    对话记录
+                    对话与执行轨迹
+                    {outline ? ` (${fmt(outline.turn_count)} 轮)` : ''}
                   </button>
                   <button
                     type="button"
@@ -1109,7 +1385,7 @@ export function SessionExplorerSection({
                     className={inspectorTab === 'requests' ? 'is-active' : ''}
                     onClick={() => setInspectorTab('requests')}
                   >
-                    请求与 Token 明细
+                    逐请求 Token 明细
                     {reqData ? ` (${fmt(reqData.count)})` : ''}
                   </button>
                   <button
@@ -1119,7 +1395,7 @@ export function SessionExplorerSection({
                     className={inspectorTab === 'files' ? 'is-active' : ''}
                     onClick={() => setInspectorTab('files')}
                   >
-                    文件与来源位置
+                    涉及文件与路径
                     {inspector ? ` (${fmt(inspector.unique_file_count)})` : ''}
                   </button>
                 </div>
@@ -1130,40 +1406,84 @@ export function SessionExplorerSection({
                   </div>
                 )}
 
-                {/* Tab 1: Conversation */}
+                {/* Tab 1: Structured Conversation & Trajectory Reader */}
                 {inspectorTab === 'conversation' && (
-                  <div className="awbInspectorBody">
+                  <div className="awbInspectorBody awbReaderBody">
                     <div className="awbConvToolbar">
                       <div className="awbConvToolbarLeft">
-                        <div className="awbSegmented" role="group" aria-label="对话视图">
+                        <div className="awbSegmented" role="group" aria-label="对话轨迹模式">
                           <button
                             type="button"
-                            className={convView === 'key' ? 'is-active' : ''}
-                            aria-pressed={convView === 'key'}
+                            className={readerMode === 'trajectory' ? 'is-active' : ''}
                             onClick={() => {
-                              setConvView('key')
+                              setReaderMode('trajectory')
                               setConvOffset(0)
                             }}
                           >
-                            关键节点
+                            轨迹聚合
                           </button>
                           <button
                             type="button"
-                            className={convView === 'full' ? 'is-active' : ''}
-                            aria-pressed={convView === 'full'}
+                            className={readerMode === 'key' ? 'is-active' : ''}
                             onClick={() => {
-                              setConvView('full')
+                              setReaderMode('key')
                               setConvOffset(0)
                             }}
                           >
-                            完整详情
+                            仅关键问答
+                          </button>
+                          <button
+                            type="button"
+                            className={readerMode === 'full' ? 'is-active' : ''}
+                            onClick={() => {
+                              setReaderMode('full')
+                              setConvOffset(0)
+                            }}
+                          >
+                            完整平铺
                           </button>
                         </div>
-                        <span className="awbMutedText">
-                          关键节点仅保留用户输入与每轮最终回复
-                        </span>
+
+                        {activeHighlight && (
+                          <div className="awbHitNavPill tnum">
+                            <span>高亮「{activeHighlight}」</span>
+                            <button
+                              type="button"
+                              onClick={() => stepSearchHit(-1)}
+                              title="上一处命中"
+                            >
+                              ↑
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => stepSearchHit(1)}
+                              title="下一处命中"
+                            >
+                              ↓
+                            </button>
+                            {highlightOverride && (
+                              <button
+                                type="button"
+                                onClick={() => setHighlightOverride('')}
+                                title="清除高亮"
+                              >
+                                ×
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
+
                       <div className="awbExportGroup">
+                        {(outline?.turns?.length || 0) > 1 && (
+                          <button
+                            type="button"
+                            className={`awbBtnGhost awbBtnSm${showOutline ? ' is-active' : ''}`}
+                            onClick={() => setShowOutline(v => !v)}
+                          >
+                            {showOutline ? '隐藏提问目录' : `提问目录 (${outline?.turns.length})`}
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="awbBtnSecondary awbBtnSm"
@@ -1179,7 +1499,7 @@ export function SessionExplorerSection({
                             })
                           }}
                         >
-                          {copiedConvMd ? '✓ 已复制 MD' : '复制对话 MD'}
+                          {copiedConvMd ? '✓ 已复制 MD' : '复制 MD'}
                         </button>
                         <button
                           type="button"
@@ -1192,99 +1512,236 @@ export function SessionExplorerSection({
                             downloadMarkdown(`awb-session-${slug}.md`, md)
                           }}
                         >
-                          导出对话 Markdown
+                          导出 MD
                         </button>
                       </div>
                     </div>
 
-                    {convError && <div className="awbCallout is-err">{convError}</div>}
-                    {conversation === null && !convError && (
-                      <div className="awbEmptyState">正在读取对话消息…</div>
-                    )}
-                    {conversation?.count === 0 && (
-                      <div className="awbEmptyState">所选日期窗口内没有可读取的文字消息。</div>
-                    )}
+                    <div
+                      className={`awbReaderGrid${
+                        showOutline && (outline?.turns?.length || 0) > 1 ? ' has-outline' : ''
+                      }`}
+                    >
+                      <div className="awbMessageScroll" ref={msgContainerRef}>
+                        {convError && <div className="awbCallout is-err">{convError}</div>}
+                        {conversation === null && !convError && (
+                          <div className="awbEmptyState">正在读取对话与执行轨迹…</div>
+                        )}
+                        {conversation?.count === 0 && (
+                          <div className="awbEmptyState">该会话暂无已归档的文本消息正文。</div>
+                        )}
 
-                    <div className="awbMessageList">
-                      {conversation?.items.map(msg => {
-                        const isUser = msg.role === 'user'
-                        const isOmitted =
-                          msg.content_state === 'stats_only' ||
-                          msg.content_state === 'missing' ||
-                          !!msg.omission_reason
-                        return (
-                          <article
-                            key={msg.id}
-                            className={`awbMsgItem ${isUser ? 'is-user' : 'is-assistant'}`}
-                          >
-                            <div className="awbMsgHead">
-                              <div className="awbMsgRole">
-                                <strong>{isUser ? '用户' : 'Agent'}</strong>
-                                <span className="tnum">{formatDateTime(msg.occurred_at)}</span>
-                                {isOmitted && (
-                                  <span className="awbTag is-warn">
-                                    {msg.content_state === 'stats_only'
-                                      ? '仅统计（正文未归档）'
-                                      : msg.omission_reason || '正文省略'}
-                                  </span>
+                        <div className="awbMessageList">
+                          {trajectoryBlocks.map(block => {
+                            if (block.kind === 'capsule') {
+                              const open = !!expandedCapsules[block.id]
+                              return (
+                                <div key={block.id} className="awbTrajectoryCapsule">
+                                  <button
+                                    type="button"
+                                    className={`awbCapsuleToggle${open ? ' is-open' : ''}`}
+                                    aria-expanded={open}
+                                    onClick={() =>
+                                      setExpandedCapsules(prev => ({
+                                        ...prev,
+                                        [block.id]: !prev[block.id],
+                                      }))
+                                    }
+                                  >
+                                    <span className="awbCapsuleDot" aria-hidden="true" />
+                                    <strong>
+                                      {open ? '▾ 收起中间执行轨迹' : '▸ 展开中间执行轨迹'}
+                                    </strong>
+                                    <span className="awbMutedText tnum">
+                                      共 {block.steps.length} 步中间响应 / 工具协作（
+                                      {formatTimeShort(block.steps[0].occurred_at)}）
+                                    </span>
+                                  </button>
+
+                                  {open && (
+                                    <div className="awbCapsuleSteps">
+                                      {block.steps.map((step, sIdx) => (
+                                        <div key={step.id} className="awbCapsuleStepItem">
+                                          <div className="awbMsgHead">
+                                            <div className="awbMsgRole">
+                                              <strong>中间步骤 #{sIdx + 1}</strong>
+                                              <span className="tnum">
+                                                {formatDateTime(step.occurred_at)}
+                                              </span>
+                                            </div>
+                                            {step.body && (
+                                              <button
+                                                type="button"
+                                                className="awbCopyBtn"
+                                                onClick={() => void copyMessage(step.id, step.body)}
+                                              >
+                                                {copiedId === step.id ? '✓ 已复制' : '复制'}
+                                              </button>
+                                            )}
+                                          </div>
+                                          {step.body ? (
+                                            <div className="awbMsgBody">
+                                              <MarkdownMessage
+                                                content={step.body}
+                                                highlight={activeHighlight}
+                                              />
+                                            </div>
+                                          ) : (
+                                            <div className="awbMsgBody is-empty">
+                                              （结构化工具或非文本步骤）
+                                            </div>
+                                          )}
+                                        </div>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              )
+                            }
+
+                            const msg = block.msg
+                            const tMeta = block.turnMeta
+                            const isUser = msg.role === 'user'
+                            const displayBody = isUser ? cleanUserPromptBody(msg.body) : msg.body
+                            const isOmitted =
+                              msg.content_state === 'stats_only' ||
+                              msg.content_state === 'missing' ||
+                              !!msg.omission_reason
+
+                            return (
+                              <article
+                                key={msg.id}
+                                data-msg-id={msg.id}
+                                className={`awbMsgItem ${isUser ? 'is-user' : 'is-assistant'}`}
+                              >
+                                <div className="awbMsgHead">
+                                  <div className="awbMsgRole">
+                                    {tMeta && (
+                                      <span className="awbTurnBadge tnum">
+                                        #{tMeta.turn_number}
+                                      </span>
+                                    )}
+                                    <strong>{isUser ? '用户提问' : 'Agent 回复'}</strong>
+                                    <span className="tnum">{formatDateTime(msg.occurred_at)}</span>
+
+                                    {tMeta && (
+                                      <span className="awbTurnMetaStrip tnum">
+                                        {tMeta.duration_ms > 0 && (
+                                          <em>耗时 {formatDurationCompact(tMeta.duration_ms)}</em>
+                                        )}
+                                        {tMeta.turn_tokens != null && (
+                                          <em>{fmtCompact(tMeta.turn_tokens)} Tok</em>
+                                        )}
+                                        {tMeta.files_count > 0 && (
+                                          <em title={tMeta.files_touched.join(', ')}>
+                                            涉及 {tMeta.files_count} 文件
+                                          </em>
+                                        )}
+                                        {tMeta.models[0] && (
+                                          <em className="mono">{tMeta.models[0]}</em>
+                                        )}
+                                      </span>
+                                    )}
+
+                                    {isOmitted && (
+                                      <span className="awbTag is-warn">
+                                        {msg.content_state === 'stats_only'
+                                          ? '仅统计（正文未归档）'
+                                          : msg.omission_reason || '正文省略'}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {displayBody && (
+                                    <button
+                                      type="button"
+                                      className="awbCopyBtn"
+                                      onClick={() => void copyMessage(msg.id, displayBody)}
+                                    >
+                                      {copiedId === msg.id ? '✓ 已复制' : '复制'}
+                                    </button>
+                                  )}
+                                </div>
+                                {displayBody ? (
+                                  <div className="awbMsgBody">
+                                    <MarkdownMessage
+                                      content={displayBody}
+                                      highlight={activeHighlight}
+                                    />
+                                  </div>
+                                ) : (
+                                  <div className="awbMsgBody is-empty">
+                                    {msg.omission_reason
+                                      ? `正文未收录：${msg.omission_reason}`
+                                      : '（无文本正文）'}
+                                  </div>
                                 )}
-                              </div>
-                              {msg.body && (
-                                <button
-                                  type="button"
-                                  className="awbCopyBtn"
-                                  onClick={() => void copyMessage(msg.id, msg.body)}
-                                >
-                                  {copiedId === msg.id ? '✓ 已复制' : '复制'}
-                                </button>
-                              )}
-                            </div>
-                            {msg.body ? (
-                              <div className="awbMsgBody">
-                                <MarkdownMessage content={msg.body} highlight={sessionQuery} />
-                              </div>
-                            ) : (
-                              <div className="awbMsgBody is-empty">
-                                {msg.omission_reason
-                                  ? `正文未收录：${msg.omission_reason}`
-                                  : '（无文本正文）'}
-                              </div>
-                            )}
-                          </article>
-                        )
-                      })}
-                    </div>
-
-                    {conversation && conversation.count > 100 && (
-                      <div className="awbPaginationBar tnum">
-                        <span>
-                          第 {convOffset + 1}–{Math.min(convOffset + 100, conversation.count)} /{' '}
-                          {conversation.count} 条
-                        </span>
-                        <div className="awbPagerBtns">
-                          <button
-                            type="button"
-                            className="awbBtnSecondary"
-                            disabled={convOffset === 0}
-                            onClick={() => setConvOffset(x => Math.max(0, x - 100))}
-                          >
-                            上一页
-                          </button>
-                          <button
-                            type="button"
-                            className="awbBtnSecondary"
-                            disabled={convOffset + 100 >= conversation.count}
-                            onClick={() => setConvOffset(x => x + 100)}
-                          >
-                            下一页
-                          </button>
+                              </article>
+                            )
+                          })}
                         </div>
+
+                        {conversation && conversation.count > 100 && (
+                          <div className="awbPaginationBar tnum" style={{ marginTop: '12px' }}>
+                            <span>
+                              第 {convOffset + 1}–{Math.min(convOffset + 100, conversation.count)} /{' '}
+                              {conversation.count} 条消息
+                            </span>
+                            <div className="awbPagerBtns">
+                              <button
+                                type="button"
+                                className="awbBtnSecondary awbBtnSm"
+                                disabled={convOffset === 0}
+                                onClick={() => setConvOffset(x => Math.max(0, x - 100))}
+                              >
+                                上一页
+                              </button>
+                              <button
+                                type="button"
+                                className="awbBtnSecondary awbBtnSm"
+                                disabled={convOffset + 100 >= conversation.count}
+                                onClick={() => setConvOffset(x => x + 100)}
+                              >
+                                下一页
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
-                    )}
+
+                      {/* Right-Edge Turn Outline Minimap */}
+                      {showOutline && (outline?.turns?.length || 0) > 1 && (
+                        <aside className="awbTurnOutline" aria-label="提问轮次目录大纲">
+                          <div className="awbTurnOutlineHead">
+                            <strong>提问目录</strong>
+                            <span className="tnum">{outline?.turns.length} 轮</span>
+                          </div>
+                          <div className="awbTurnOutlineList">
+                            {outline?.turns.map(turn => (
+                              <button
+                                key={`${turn.turn_number}:${turn.message_id}`}
+                                type="button"
+                                className="awbTurnOutlineItem"
+                                onClick={() => jumpToTurn(turn)}
+                                title={turn.preview}
+                              >
+                                <div className="awbTurnOutlineTop tnum">
+                                  <b>#{turn.turn_number}</b>
+                                  <span>{turn.occurred_at.slice(11, 16)}</span>
+                                  {turn.turn_tokens != null && (
+                                    <em>{fmtCompact(turn.turn_tokens)}</em>
+                                  )}
+                                </div>
+                                <p>{turn.preview}</p>
+                              </button>
+                            ))}
+                          </div>
+                        </aside>
+                      )}
+                    </div>
                   </div>
                 )}
 
-                {/* Tab 2: Per-Request / Per-Aggregate Token Breakdown */}
+                {/* Tab 2: Per-Request Token Breakdown */}
                 {inspectorTab === 'requests' && (
                   <div className="awbInspectorBody">
                     <div className="awbConvToolbar">
@@ -1295,14 +1752,14 @@ export function SessionExplorerSection({
                             className={reqScope === 'session' ? 'is-active' : ''}
                             onClick={() => setReqScope('session')}
                           >
-                            整条会话周期
+                            整条会话生命周期
                           </button>
                           <button
                             type="button"
                             className={reqScope === 'filter' ? 'is-active' : ''}
                             onClick={() => setReqScope('filter')}
                           >
-                            当前列表日期
+                            仅当前筛选区间
                           </button>
                         </div>
                         {reqData && (
@@ -1322,20 +1779,20 @@ export function SessionExplorerSection({
                           downloadCsv(`awb-requests-${slug}.csv`, headers, rows)
                         }}
                       >
-                        导出请求 CSV
+                        导出 CSV
                       </button>
                     </div>
 
                     {reqError && <div className="awbCallout is-err">{reqError}</div>}
                     {reqLoading && (
-                      <div className="awbEmptyState">正在加载该会话的请求与 Token 明细…</div>
+                      <div className="awbEmptyState">正在加载该会话的逐请求 Token 明细…</div>
                     )}
 
                     {reqData && !reqLoading && (
                       <>
                         {reqData.items.length === 0 ? (
                           <div className="awbEmptyState">
-                            所选时间范围内未查询到该会话的归属用量记录（可能跨日期边界或仅存在元数据）。
+                            所选时间范围内未查询到该会话的归属用量记录。
                           </div>
                         ) : (
                           <>
@@ -1365,12 +1822,6 @@ export function SessionExplorerSection({
                               </div>
                             </div>
 
-                            {reqData.count > reqData.items.length && (
-                              <p className="awbFinePrint tnum">
-                                共 {fmt(reqData.count)} 条记录，当前展示最近 {fmt(reqData.items.length)} 条。
-                              </p>
-                            )}
-
                             <div className="awbTableWrap">
                               <table className="awbTable awbTableCompact awbReqTable">
                                 <thead>
@@ -1392,10 +1843,7 @@ export function SessionExplorerSection({
                                         : null
                                     return (
                                       <tr key={item.request_id}>
-                                        <td
-                                          className="tnum awbMutedCell"
-                                          title={`${formatDateTime(item.occurred_at)} · ${precisionLabel(item.precision)}`}
-                                        >
+                                        <td className="tnum awbMutedCell">
                                           {formatTimeShort(item.occurred_at)}
                                         </td>
                                         <td className="mono awbModelCell" title={item.model}>
@@ -1408,13 +1856,10 @@ export function SessionExplorerSection({
                                             ? '未知'
                                             : requestCountLabel(item)}
                                         </td>
-                                        <td className="num tnum" title={fmt(item.fresh_input_tokens)}>
+                                        <td className="num tnum">
                                           {fmtCompact(item.fresh_input_tokens)}
                                         </td>
-                                        <td
-                                          className="num tnum"
-                                          title={`缓存读取 ${fmt(item.cached_input_tokens)}`}
-                                        >
+                                        <td className="num tnum">
                                           {fmtCompact(item.cached_input_tokens)}
                                           {hr !== null && (
                                             <span className="awbMutedText">
@@ -1423,10 +1868,10 @@ export function SessionExplorerSection({
                                             </span>
                                           )}
                                         </td>
-                                        <td className="num tnum" title={fmt(item.output_tokens)}>
+                                        <td className="num tnum">
                                           {fmtCompact(item.output_tokens)}
                                         </td>
-                                        <td className="num tnum" title={fmt(item.total_tokens)}>
+                                        <td className="num tnum">
                                           <strong>{fmtCompact(item.total_tokens)}</strong>
                                         </td>
                                       </tr>
@@ -1461,26 +1906,19 @@ export function SessionExplorerSection({
                             <strong>{formatBytes(inspector.record_bytes)}</strong>
                             <span>
                               {selected.agent === 'hermes'
-                                ? 'Hermes 使用共享数据库，无法按单条会话分摊磁盘大小'
-                                : `${inspector.sources.length} 个原始文件（非运行时 RAM）`}
+                                ? 'Hermes 使用共享数据库'
+                                : `${inspector.sources.length} 个原始文件`}
                             </span>
                           </div>
                           <div>
                             <small>已确认涉及文件</small>
                             <strong>{fmt(inspector.unique_file_count)}</strong>
                             <span>
-                              {fmt(inspector.confirmed_event_count)} 次确认操作 ·{' '}
-                              {fmt(inspector.possible_file_count)} 条待核实路径
+                              {fmt(inspector.confirmed_event_count)} 次操作 ·{' '}
+                              {fmt(inspector.possible_file_count)} 条引用路径
                             </span>
                           </div>
                         </div>
-
-                        {selected.agent === 'hermes' && inspector.payload_bytes !== null && (
-                          <p className="awbFinePrint">
-                            本会话消息与工具载荷约 {formatBytes(inspector.payload_bytes)}
-                            ；并非数据库实际占用量，也不是内存占用。
-                          </p>
-                        )}
 
                         <h4 className="awbSubHeading">来源位置</h4>
                         <div className="awbPathList">
@@ -1494,13 +1932,8 @@ export function SessionExplorerSection({
                             {inspector.cwd && (
                               <button
                                 type="button"
-                                className="awbBtnSecondary"
+                                className="awbBtnSecondary awbBtnSm"
                                 disabled={!isLocalDevice}
-                                title={
-                                  isLocalDevice
-                                    ? '在 Finder 打开工作目录'
-                                    : '远端设备路径需在原电脑打开'
-                                }
                                 onClick={() =>
                                   void revealFolder(
                                     selected.agent,
@@ -1518,29 +1951,13 @@ export function SessionExplorerSection({
                           {inspector.sources.map(src => (
                             <div className="awbPathItem" key={src.path}>
                               <div>
-                                <span className="awbMetaChip">
-                                  {src.status === 'shared_database'
-                                    ? '共享数据库'
-                                    : src.status === 'remote'
-                                      ? '远端记录'
-                                      : '会话原始文件'}
-                                </span>
+                                <span className="awbMetaChip">原始记录</span>
                                 <code className="mono">{src.path}</code>
-                                <small className="awbMutedText tnum">
-                                  {src.bytes === null
-                                    ? '无法单独计算大小'
-                                    : formatBytes(src.bytes)}
-                                </small>
                               </div>
                               <button
                                 type="button"
-                                className="awbBtnSecondary"
+                                className="awbBtnSecondary awbBtnSm"
                                 disabled={!isLocalDevice}
-                                title={
-                                  isLocalDevice
-                                    ? '在 Finder 打开所在文件夹'
-                                    : '远端设备路径需在原电脑打开'
-                                }
                                 onClick={() =>
                                   void revealFolder(
                                     selected.agent,
@@ -1558,14 +1975,8 @@ export function SessionExplorerSection({
                         </div>
 
                         <h4 className="awbSubHeading">文件操作证据</h4>
-                        <p className="awbFinePrint">
-                          {inspector.coverage} 当前文件状态为打开详情时的本机实时核查。
-                        </p>
-
                         {inspector.file_events.length === 0 ? (
-                          <div className="awbEmptyState">
-                            尚未提取到文件操作线索；不能据此判定会话没有产出文件。
-                          </div>
+                          <div className="awbEmptyState">尚未提取到结构化文件操作记录。</div>
                         ) : (
                           <div className="awbFileEventList">
                             {inspector.file_events.map((ev, idx) => (
@@ -1575,35 +1986,35 @@ export function SessionExplorerSection({
                               >
                                 <div className="awbFileEventTop">
                                   <span
-                                    className={`awbTag ${ev.relation === 'referenced' ? 'is-warn' : 'is-ok'}`}
+                                    className={`awbTag ${
+                                      ev.relation === 'referenced' ? 'is-warn' : 'is-ok'
+                                    }`}
                                   >
                                     {ev.relation === 'referenced'
-                                      ? '待核实路径'
+                                      ? '引用路径'
                                       : ev.relation === 'created'
                                         ? '创建'
                                         : ev.relation === 'deleted'
                                           ? '删除'
-                                          : ev.relation === 'created/modified'
-                                            ? '写入'
-                                            : '修改'}
+                                          : '写入/修改'}
                                   </span>
                                   <span className="awbMutedText tnum">
-                                    {formatDateTime(ev.occurred_at)} · {formatEvidence(ev.evidence)}
+                                    {formatDateTime(ev.occurred_at)} ·{' '}
+                                    {formatEvidence(ev.evidence)}
                                   </span>
                                 </div>
                                 <code className="mono awbFilePath">{ev.native_path}</code>
                                 <div className="awbFileEventFoot">
                                   <small className="awbMutedText tnum">
-                                    当前状态：
                                     {ev.current_state === 'present'
-                                      ? `存在 · ${formatBytes(ev.current_bytes)}`
+                                      ? `本机存在 · ${formatBytes(ev.current_bytes)}`
                                       : ev.current_state === 'missing'
                                         ? '本机未找到'
-                                        : '远端 / 无法核查'}
+                                        : '远端记录'}
                                   </small>
                                   <button
                                     type="button"
-                                    className="awbBtnGhost"
+                                    className="awbBtnGhost awbBtnSm"
                                     disabled={!isLocalDevice}
                                     onClick={() =>
                                       void revealFolder(
@@ -1615,7 +2026,7 @@ export function SessionExplorerSection({
                                       )
                                     }
                                   >
-                                    打开所在文件夹
+                                    Finder 定位
                                   </button>
                                 </div>
                               </article>

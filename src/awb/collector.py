@@ -574,14 +574,17 @@ class Outbox:
                             if message["role"] in {"user", "assistant"} and _in_backfill_scope(
                                     source_scope, session["id"], session["cwd"], iso_utc(message["timestamp"])):
                                 eligible += 1
-            elif agent == "antigravity":
+            elif agent in {"antigravity", "nexus"}:
                 root = Path(source["root"]).expanduser().resolve()
                 if not root.is_dir():
-                    raise FileNotFoundError("Antigravity root unavailable")
-                summaries = _antigravity_summaries(root)
+                    raise FileNotFoundError(f"{agent} root unavailable")
+                summaries = _nexus_summaries(root, source) if agent == "nexus" else _antigravity_summaries(root)
                 brain_dir = root / "brain"
                 units = eligible = 0
-                files = sorted(brain_dir.glob("*/.system_generated/logs/transcript_full.jsonl"), key=str) if brain_dir.is_dir() else []
+                if agent == "nexus":
+                    files = _nexus_transcript_files(root, summaries)
+                else:
+                    files = sorted(brain_dir.glob("*/.system_generated/logs/transcript_full.jsonl"), key=str) if brain_dir.is_dir() else []
                 for file in files:
                     if not file.is_file():
                         continue
@@ -1220,8 +1223,16 @@ def _antigravity_summaries(root: Path) -> dict[str, dict]:
     if not summary_db.is_file():
         return {}
     result: dict[str, dict] = {}
+    conn = None
     try:
-        with closing(sqlite3.connect(summary_db.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
+        try:
+            conn = sqlite3.connect(summary_db.as_uri() + "?mode=ro", uri=True, timeout=3)
+            conn.execute("SELECT 1").fetchone()
+        except sqlite3.OperationalError:
+            if conn is not None:
+                conn.close()
+            conn = sqlite3.connect(summary_db.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=3)
+        with closing(conn):
             conn.execute("PRAGMA query_only=ON")
             conn.row_factory = sqlite3.Row
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -1243,6 +1254,199 @@ def _antigravity_summaries(root: Path) -> dict[str, dict]:
     except (sqlite3.Error, OSError):
         return result
     return result
+
+
+def _is_nexus_workspace(workspace_uris: Any) -> bool:
+    if not workspace_uris:
+        return False
+    raw = json.dumps(workspace_uris, ensure_ascii=False) if isinstance(workspace_uris, list) else str(workspace_uris)
+    lower = unquote(raw).lower()
+    return (
+        "nexus_proactive_agy_" in lower
+        or "nexus_agy_brain_" in lower
+        or "/nexusprojects" in lower
+        or "/personal/nexus" in lower
+        or "/runtime/nexus" in lower
+    )
+
+
+def _nexus_session_source(cwd: str | None, workspace_uris: Any = None) -> str:
+    combined = f"{cwd or ''} {unquote(str(workspace_uris or ''))}".lower()
+    if "nexusprojects" in combined:
+        return "nexus_task"
+    if "nexus_proactive_agy_" in combined or "nexus_agy_brain_" in combined:
+        return "nexus_brain"
+    return "nexus_cli"
+
+
+def _nexus_summaries(root: Path, source: dict | None = None) -> dict[str, dict]:
+    """Read Nexus-scoped conversations from Antigravity CLI conversation_summaries.db."""
+    summary_db = root / "conversation_summaries.db"
+    result: dict[str, dict] = {}
+    if summary_db.is_file():
+        conn = None
+        try:
+            try:
+                conn = sqlite3.connect(summary_db.as_uri() + "?mode=ro", uri=True, timeout=3)
+                conn.execute("SELECT 1").fetchone()
+            except sqlite3.OperationalError:
+                if conn is not None:
+                    conn.close()
+                conn = sqlite3.connect(summary_db.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=3)
+            with closing(conn):
+                conn.execute("PRAGMA query_only=ON")
+                conn.row_factory = sqlite3.Row
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "conversation_summaries" in tables:
+                    available = {r[1] for r in conn.execute("PRAGMA table_info(conversation_summaries)")}
+                    cols = [c for c in _ANTIGRAVITY_SUMMARY_FIELDS if c in available]
+                    if "conversation_id" in cols and "workspace_uris" in available:
+                        query = (
+                            "SELECT " + ",".join(cols) +
+                            " FROM conversation_summaries WHERE lower(coalesce(workspace_uris,'')) LIKE '%nexus%'"
+                        )
+                        for row in conn.execute(query):
+                            cid = row["conversation_id"]
+                            ws = row["workspace_uris"]
+                            if isinstance(cid, str) and cid and _is_nexus_workspace(ws):
+                                result[cid] = {k: row[k] for k in cols}
+        except (sqlite3.Error, OSError):
+            pass
+    # Also check recent Nexus brain_runs NDJSON files in case a brand-new run has not
+    # yet been indexed into conversation_summaries.db.
+    brain_logs = (source or {}).get("nexus_brain_logs")
+    if isinstance(brain_logs, str) and brain_logs.strip():
+        log_dir = Path(brain_logs).expanduser()
+        if log_dir.is_dir():
+            try:
+                ndjson_files = sorted(log_dir.glob("*_agy.ndjson"), key=lambda p: p.name, reverse=True)[:50]
+                for log_file in ndjson_files:
+                    try:
+                        with log_file.open("r", encoding="utf-8", errors="replace") as fh:
+                            first = fh.readline()
+                        if not first:
+                            continue
+                        obj = json.loads(first)
+                        cid = obj.get("conversation_id")
+                        if isinstance(cid, str) and cid and cid not in result:
+                            cwd = (obj.get("init") or {}).get("cwd") if isinstance(obj.get("init"), dict) else None
+                            ws = [f"file://{cwd}"] if isinstance(cwd, str) and cwd else ["file:///tmp/nexus_proactive_agy_live"]
+                            result[cid] = {"conversation_id": cid, "workspace_uris": json.dumps(ws)}
+                    except (OSError, ValueError, TypeError):
+                        continue
+            except OSError:
+                pass
+    return result
+
+
+def _nexus_transcript_files(root: Path, summaries: dict[str, dict]) -> list[Path]:
+    brain_dir = root / "brain"
+    if not brain_dir.is_dir():
+        return []
+    files: list[Path] = []
+    for conv_id in sorted(summaries.keys()):
+        tf = brain_dir / conv_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+        if tf.is_file():
+            files.append(tf)
+    return files
+
+
+def _clean_single_line(text: str, limit: int = 96) -> str:
+    cleaned = re.sub(r"\s+", " ", text or "").strip()
+    if len(cleaned) > limit:
+        return cleaned[:limit - 1].rstrip() + "…"
+    return cleaned
+
+
+def _extract_nexus_title(file: Path, session_source: str, cwd: str | None) -> str | None:
+    """Derive a concise, human-readable title for Nexus task & brain runs."""
+    user_text = ""
+    last_response = ""
+    try:
+        with file.open("rb") as stream:
+            for idx, line in enumerate(stream):
+                if idx > 15:
+                    break
+                if not line.endswith(b"\n"):
+                    break
+                try:
+                    rec = json.loads(line)
+                except (UnicodeError, json.JSONDecodeError):
+                    continue
+                if isinstance(rec, dict) and rec.get("type") == "USER_INPUT" and isinstance(rec.get("content"), str):
+                    user_text = _strip_user_request(rec["content"])
+                    break
+            # Read tail (up to 64 KiB) to extract final planner response summary
+            size = stream.seek(0, os.SEEK_END)
+            tail_start = max(0, size - 65536)
+            stream.seek(tail_start)
+            if tail_start > 0:
+                stream.readline()
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    break
+                try:
+                    rec = json.loads(line)
+                except (UnicodeError, json.JSONDecodeError):
+                    continue
+                if isinstance(rec, dict) and rec.get("type") == "PLANNER_RESPONSE" and isinstance(rec.get("content"), str) and rec["content"].strip():
+                    last_response = rec["content"].strip()
+    except OSError:
+        return None
+
+    if session_source == "nexus_task":
+        m = re.search(r"请高质量完成以下任务[：:]\s*([^\r\n]+)", user_text)
+        if m:
+            return "[任务] " + _clean_single_line(m.group(1), 88)
+        if cwd:
+            folder = Path(cwd).name
+            folder = re.sub(r"^\d+_", "", folder).replace("_", " ").strip()
+            if folder:
+                return "[任务] " + _clean_single_line(folder, 88)
+        if user_text:
+            first_line = next((ln.strip().lstrip("# ") for ln in user_text.splitlines() if ln.strip()), "")
+            if first_line:
+                return "[任务] " + _clean_single_line(first_line, 88)
+        return "[任务] Nexus 任务执行"
+
+    if session_source == "nexus_brain":
+        # Prefer explicit summary from final JSON output
+        if last_response:
+            m_sum = re.search(r'"summary"\s*:\s*"((?:[^"\\]|\\.)+)"', last_response)
+            if m_sum:
+                try:
+                    decoded = json.loads(f'"{m_sum.group(1)}"')
+                except ValueError:
+                    decoded = m_sum.group(1)
+                if decoded.strip():
+                    return "[大脑] " + _clean_single_line(decoded, 88)
+            titles = re.findall(r'"title"\s*:\s*"((?:[^"\\]|\\.)+)"', last_response)
+            if titles:
+                uniq: list[str] = []
+                for raw_t in titles:
+                    try:
+                        t = json.loads(f'"{raw_t}"').strip()
+                    except ValueError:
+                        t = raw_t.strip()
+                    if t and t not in uniq:
+                        uniq.append(t)
+                    if len(uniq) >= 2:
+                        break
+                if uniq:
+                    return "[大脑分诊] " + _clean_single_line(" / ".join(uniq), 84)
+        if "主动大脑唤醒指令" in user_text:
+            return "[大脑] 主动大脑巡检"
+        if "跨源认知分诊" in user_text:
+            return "[大脑] 跨源认知分诊"
+        first_line = next((ln.strip().lstrip("# ") for ln in user_text.splitlines() if ln.strip()), "")
+        if first_line:
+            return "[大脑] " + _clean_single_line(first_line, 88)
+        return "[大脑] Nexus 后台分析"
+
+    first_line = next((ln.strip().lstrip("# ") for ln in user_text.splitlines() if ln.strip()), "")
+    if first_line:
+        return "[Nexus] " + _clean_single_line(first_line, 88)
+    return "[Nexus] CLI 运行"
 
 
 def _unescape_pbtxt(raw: str) -> str:
@@ -1711,6 +1915,311 @@ def scan_antigravity(source: dict, outbox: Outbox, device_id: str, *,
     return count
 
 
+def scan_nexus(source: dict, outbox: Outbox, device_id: str, *,
+               backfill_scope: dict | None = None, after_locator: str | None = None,
+               max_units: int | None = None, progress: dict | None = None,
+               only_files: list[Path] | None = None) -> int:
+    """Scan Nexus-scoped Antigravity CLI transcripts (`~/.gemini/antigravity-cli`)."""
+    from .session_identity import identity
+
+    root = Path(source["root"]).expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError("Antigravity CLI root unavailable for Nexus")
+    sid = source["id"]
+    policy = source.get("content_policy", "stats_only")
+    backfill = backfill_scope is not None
+    summaries = _nexus_summaries(root, source)
+    if only_files is not None:
+        all_files = sorted(only_files, key=str)
+    else:
+        all_files = _nexus_transcript_files(root, summaries)
+    files = [f for f in all_files if f.is_file() and (after_locator is None or str(f) > after_locator)]
+    if progress is not None:
+        progress["has_more"] = max_units is not None and len(files) > max_units
+        progress["units"] = min(len(files), max_units) if max_units is not None else len(files)
+    if max_units is not None:
+        files = files[:max_units]
+    count = 0
+    for file in files:
+        if not file.is_file():
+            continue
+        conv_id = file.parents[2].name
+        if not conv_id:
+            continue
+        locator = str(file)
+        if outbox.is_blocked(sid, conv_id):
+            if backfill:
+                outbox.advance_content_backfill(sid, locator, 0)
+            continue
+        st = file.stat()
+        fingerprint = f"{st.st_dev}:{st.st_ino}"
+        cursor = None if backfill else outbox.cursor(sid, locator)
+        offset = cursor["offset"] if cursor and cursor["fingerprint"] == fingerprint and st.st_size >= cursor["offset"] else 0
+        # Fast-skip already fully scanned unchanged files without re-reading disk
+        if not backfill and cursor is not None and offset == st.st_size:
+            continue
+        summary = summaries.get(conv_id, {})
+        ws_uris = summary.get("workspace_uris")
+        cwd = _antigravity_cwd(ws_uris)
+        session_source = _nexus_session_source(cwd, ws_uris)
+        title = (summary.get("title") or "").strip() if isinstance(summary.get("title"), str) else ""
+        title = title or _antigravity_annotation_title(root, conv_id) or _extract_nexus_title(file, session_source, cwd)
+        raw_parent = summary.get("parent_conversation_id")
+        parent_session_id = raw_parent.strip() if isinstance(raw_parent, str) and raw_parent.strip() else None
+
+        parsed_lines: list[tuple[int, int, dict | None, bytes]] = []
+        with file.open("rb") as stream:
+            stream.seek(offset)
+            while True:
+                before = stream.tell()
+                line = stream.readline()
+                if not line or not line.endswith(b"\n"):
+                    break
+                after = stream.tell()
+                try:
+                    rec = json.loads(line)
+                except (UnicodeError, json.JSONDecodeError):
+                    parsed_lines.append((before, after, None, line))
+                else:
+                    parsed_lines.append((before, after, rec if isinstance(rec, dict) else {"type": "NON_OBJECT"}, line))
+
+        last_non_running = -1
+        for idx, (_, _, rec, _) in enumerate(parsed_lines):
+            if rec is None or rec.get("status") != "RUNNING":
+                last_non_running = idx
+        to_process = parsed_lines[:last_non_running + 1] if last_non_running >= 0 else []
+        new_offset = to_process[-1][1] if to_process else offset
+
+        created_at = _antigravity_first_created_at(file)
+        if created_at is None:
+            for _, _, rec, _ in to_process:
+                if rec:
+                    created_at = iso_utc(rec.get("created_at"))
+                    if created_at:
+                        break
+
+        facts: list[dict] = []
+        if policy != "excluded" and (not backfill or _in_backfill_scope(backfill_scope, conv_id, cwd, created_at)):
+            session_payload = {
+                "title": title,
+                "cwd": cwd,
+                "created_at": created_at,
+                "session_source": session_source,
+                "parent_session_id": parent_session_id,
+                "record_bytes": int(st.st_size),
+                "sources": [locator],
+                **identity("nexus", {
+                    "session_source": session_source,
+                    "parent_session_id": parent_session_id,
+                    "created_at": created_at,
+                }),
+            }
+            facts.append(make_event(
+                sid, conv_id, "session.observed", "session", sha256(session_payload),
+                0, created_at, session_payload, device_id, source.get("environment_id"),
+            ))
+
+        if policy != "excluded":
+            for before, _, rec, raw_line in to_process:
+                if rec is None:
+                    facts.append(make_event(
+                        sid, conv_id, "gap.observed", f"invalid:{before}", "1", before, None,
+                        {"reason": "invalid_native_json", "byte_length": len(raw_line), "line_hash": sha256(list(raw_line))},
+                        device_id, source.get("environment_id"),
+                    ))
+                    continue
+                at = iso_utc(rec.get("created_at"))
+                if backfill and not _in_backfill_scope(backfill_scope, conv_id, cwd, at):
+                    continue
+                raw_step = rec.get("step_index")
+                step_index = raw_step if type(raw_step) is int and raw_step >= 0 else before
+                rec_type = rec.get("type")
+
+                if rec_type == "USER_INPUT":
+                    raw_body = rec.get("content")
+                    body_text = _strip_user_request(raw_body) if isinstance(raw_body, str) else ""
+                    original_chars = unicode_codepoints(body_text)
+                    if policy == "stats_only":
+                        state, reason, body = "stats_only", "source_policy", None
+                    else:
+                        body, changed = _redact(body_text)
+                        state, reason = ("redacted" if changed else "full"), None
+                    msg_id = f"step:{step_index}"
+                    msg_payload: dict[str, Any] = {
+                        "native_message_id": msg_id,
+                        "role": "user",
+                        "input_origin": "human",
+                        "content_state": state,
+                        "omission_reason": reason,
+                        "body": body,
+                        "source_text_char_count": original_chars,
+                        "finalized": True,
+                    }
+                    if policy == "full_content":
+                        msg_payload["native"] = native_payload(rec, _redact)
+                    facts.append(make_event(
+                        sid, conv_id, "message.observed", msg_id, "1", before, at,
+                        msg_payload, device_id, source.get("environment_id"),
+                    ))
+
+                elif rec_type == "PLANNER_RESPONSE":
+                    raw_content = rec.get("content")
+                    tool_calls = rec.get("tool_calls") if isinstance(rec.get("tool_calls"), list) else []
+                    has_content = isinstance(raw_content, str) and raw_content != ""
+                    if has_content:
+                        original_chars = unicode_codepoints(raw_content)
+                        if policy == "stats_only":
+                            state, reason, body = "stats_only", "source_policy", None
+                        else:
+                            body, changed = _redact(raw_content)
+                            state, reason = ("redacted" if changed else "full"), None
+                        msg_id = f"step:{step_index}"
+                        msg_payload = {
+                            "native_message_id": msg_id,
+                            "role": "assistant",
+                            "input_origin": "agent",
+                            "content_state": state,
+                            "omission_reason": reason,
+                            "body": body,
+                            "source_text_char_count": original_chars,
+                            "finalized": bool(not tool_calls),
+                        }
+                        if policy == "full_content":
+                            msg_payload["native"] = native_payload(rec, _redact)
+                        facts.append(make_event(
+                            sid, conv_id, "message.observed", msg_id, "1", before, at,
+                            msg_payload, device_id, source.get("environment_id"),
+                        ))
+                    elif policy == "full_content" and tool_calls:
+                        compact = {
+                            "type": rec_type,
+                            "step_index": step_index,
+                            "status": rec.get("status"),
+                            "timestamp": rec.get("created_at"),
+                            "model": rec.get("model"),
+                            "tool_calls": [{"name": tc.get("name")} for tc in tool_calls if isinstance(tc, dict)],
+                        }
+                        native = native_payload(compact, _redact)
+                        facts.append(make_event(
+                            sid, conv_id, "native.observed", f"native:step:{step_index}", sha256(native),
+                            before, at, native, device_id, source.get("environment_id"),
+                        ))
+
+                    if not backfill:
+                        raw_inp = rec.get("input_tokens")
+                        raw_out = rec.get("output_tokens")
+                        raw_cache = rec.get("cache_read_tokens")
+                        inp = raw_inp if type(raw_inp) is int and raw_inp >= 0 else 0
+                        out = raw_out if type(raw_out) is int and raw_out >= 0 else 0
+                        cache_read = raw_cache if type(raw_cache) is int and raw_cache >= 0 else 0
+                        if inp > 0 or out > 0 or cache_read > 0:
+                            usage_payload = {
+                                "usage_key": "antigravity_request",
+                                "quantity_semantics": "incremental",
+                                "coverage_scope": "request",
+                                "model": rec.get("model") or "unknown",
+                                "provider": "google",
+                                "source_time": at,
+                                "input_tokens": inp,
+                                "cached_input_tokens": cache_read,
+                                "cache_creation_tokens": 0,
+                                "output_tokens": out,
+                                "total_tokens": inp + cache_read + out,
+                                "api_call_count": 1,
+                            }
+                            facts.append(make_event(
+                                sid, conv_id, "usage.observed", f"step:{step_index}", "1",
+                                before, at, usage_payload, device_id, source.get("environment_id"),
+                            ))
+
+                    if not backfill or policy == "full_content":
+                        for tc_idx, (tool_name, relation, resolved) in enumerate(_antigravity_file_tool_events(tool_calls, cwd)):
+                            if policy == "full_content" and relation != "referenced" and source.get("artifact_roots") and os.path.isfile(resolved):
+                                facts.extend(_capture_artifacts(source, conv_id, [resolved], cwd, before, at, device_id))
+                            root_ref, relative_path = _source_cwd_file_ref(sid, cwd, resolved)
+                            native_file_id = f"ag_tool:{step_index}:{tc_idx}:{sha256([relation, resolved])}"
+                            facts.append(make_event(
+                                sid, conv_id, "file.observed", native_file_id, "1", before, at,
+                                {
+                                    "native_file_event_id": native_file_id,
+                                    "native_path": resolved,
+                                    "cwd": cwd,
+                                    "root_ref": root_ref,
+                                    "relative_path": relative_path,
+                                    "relation": relation,
+                                    "operation_status": "observed",
+                                    "run_ref": None,
+                                    "evidence_refs": [{
+                                        "kind": "antigravity_tool_call",
+                                        "tool": tool_name,
+                                        "step_index": step_index,
+                                        "source_order": before,
+                                    }],
+                                },
+                                device_id, source.get("environment_id"),
+                                {"certainty": "recorded", "rule_id": "antigravity_file_tool_v1",
+                                 "reason": "Structured file tool call in Antigravity CLI (Nexus) transcript"},
+                            ))
+
+                elif rec_type == "CHECKPOINT":
+                    if not backfill:
+                        raw_inp = rec.get("input_tokens")
+                        raw_out = rec.get("output_tokens")
+                        raw_cache = rec.get("cache_read_tokens")
+                        inp = raw_inp if type(raw_inp) is int and raw_inp >= 0 else 0
+                        out = raw_out if type(raw_out) is int and raw_out >= 0 else 0
+                        cache_read = raw_cache if type(raw_cache) is int and raw_cache >= 0 else 0
+                        if inp > 0 or out > 0 or cache_read > 0:
+                            usage_payload = {
+                                "usage_key": "antigravity_checkpoint",
+                                "quantity_semantics": "incremental",
+                                "coverage_scope": "request",
+                                "model": rec.get("model") or "unknown",
+                                "provider": "google",
+                                "source_time": at,
+                                "input_tokens": inp,
+                                "cached_input_tokens": cache_read,
+                                "cache_creation_tokens": 0,
+                                "output_tokens": out,
+                                "total_tokens": inp + cache_read + out,
+                                "api_call_count": 1,
+                            }
+                            facts.append(make_event(
+                                sid, conv_id, "usage.observed", f"step:{step_index}", "1",
+                                before, at, usage_payload, device_id, source.get("environment_id"),
+                            ))
+
+                elif rec_type in {"SYSTEM_MESSAGE", "ERROR_MESSAGE"} and policy == "full_content":
+                    content_val = rec.get("content")
+                    lean_content = content_val[:4000] if isinstance(content_val, str) else None
+                    compact = {
+                        "type": rec_type,
+                        "step_index": step_index,
+                        "status": rec.get("status"),
+                        "timestamp": rec.get("created_at"),
+                        "source": rec.get("source"),
+                        "content": lean_content,
+                    }
+                    native = native_payload(compact, _redact)
+                    facts.append(make_event(
+                        sid, conv_id, "native.observed", f"native:step:{step_index}", sha256(native),
+                        before, at, native, device_id, source.get("environment_id"),
+                    ))
+
+        if (not backfill and cursor is not None and new_offset == offset
+                and (not facts or (len(facts) == 1 and outbox.has_event(facts[0]["event_id"])))):
+            added = 0
+        else:
+            added = outbox.append(
+                sid, locator, new_offset, fingerprint, conv_id, facts,
+                advance_cursor=not backfill, cwd=cwd,
+            )
+        count += added
+        if backfill:
+            outbox.advance_content_backfill(sid, locator, added)
+    return count
+
+
 def queue_capture_upgrade(config: dict, outbox: Outbox) -> int:
     """Separately checkpointed parser/policy upgrade; never erase live cursors.
 
@@ -1771,7 +2280,7 @@ def process_content_backfill(config: dict, outbox: Outbox, max_units: int = 4) -
         try:
             progress = {}
             scope = json.loads(job["scope_json"])
-            scanners = {"codex": scan_codex, "hermes": scan_hermes, "antigravity": scan_antigravity}
+            scanners = {"codex": scan_codex, "hermes": scan_hermes, "antigravity": scan_antigravity, "nexus": scan_nexus}
             scan = scanners.get(job["agent"])
             if scan is None:
                 outbox.finish_content_backfill(sid, "unsupported_agent")
@@ -1930,6 +2439,8 @@ def run_cycle(config: dict, outbox: Outbox) -> dict:
             elif source["agent"] == "antigravity":
                 added += backfill_antigravity_checkpoint_usage_once(source, outbox, config["collector_id"])
                 added += scan_antigravity(source, outbox, config["collector_id"])
+            elif source["agent"] == "nexus":
+                added += scan_nexus(source, outbox, config["collector_id"])
             elif source["agent"] == "codex":
                 added += scan_codex(source, outbox, config["collector_id"])
             else:

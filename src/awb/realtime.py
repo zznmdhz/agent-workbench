@@ -6,7 +6,7 @@ import datetime,json,os,sqlite3,stat,time
 from collections import defaultdict
 from .collector import (HERMES_MESSAGE_FIELDS,HERMES_SESSION_FIELDS,make_event,
     native_payload,_redact,iso_utc,sha256,unicode_codepoints,send_pending,hermes_usage_payload,
-    hermes_content_size_event,scan_antigravity)
+    hermes_content_size_event,scan_antigravity,scan_nexus,_nexus_summaries,_nexus_transcript_files)
 
 _AG_SEEN_STAT: dict[tuple, dict[str, tuple[int, int, int, int]]] = {}
 _AG_SEEN_MAX = 64
@@ -75,9 +75,58 @@ def _scan_antigravity_realtime(source,outbox,device):
     _AG_SEEN_STAT[cache_key]=current_stats
     return {'queued':queued,'native_message_at':latest_iso,'scan_backlog':False}
 
+def _scan_nexus_realtime(source,outbox,device):
+    root=Path(source['root']).expanduser().resolve()
+    if not root.is_dir():raise FileNotFoundError('Antigravity CLI root unavailable for Nexus')
+    sid=source['id']
+    summaries=_nexus_summaries(root,source)
+    transcript_files=_nexus_transcript_files(root,summaries)
+    current_stats={}
+    latest_mtime=None
+    for tf in transcript_files:
+        try:
+            st=tf.stat()
+            if not stat.S_ISREG(st.st_mode):continue
+        except OSError:
+            continue
+        current_stats[str(tf)]=(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns)
+        if latest_mtime is None or st.st_mtime>latest_mtime:latest_mtime=st.st_mtime
+    latest_iso=iso_utc(latest_mtime) if latest_mtime is not None else None
+    try:
+        ost=outbox.path.resolve().stat()
+        cache_key=(str(outbox.path.resolve()),ost.st_dev,ost.st_ino,sid)
+    except OSError:
+        cache_key=(str(outbox.path),0,0,sid)
+    if not current_stats:
+        _AG_SEEN_STAT[cache_key]={}
+        return {'queued':0,'native_message_at':None,'scan_backlog':False}
+    prev=_AG_SEEN_STAT.get(cache_key)
+    if prev is not None and current_stats==prev:
+        return {'queued':0,'native_message_at':latest_iso,'scan_backlog':False}
+    with closing(outbox.connect()) as c:
+        cursors={r['locator']:(r['offset'],r['fingerprint'])
+                 for r in c.execute('SELECT locator,offset,fingerprint FROM cursors WHERE source_id=?',(sid,))}
+    changed_files=[
+        Path(loc)
+        for loc,(dev,ino,size,_mtime) in current_stats.items()
+        if loc not in cursors
+        or cursors[loc][1]!=f'{dev}:{ino}'
+        or cursors[loc][0]!=size
+    ]
+    # Bound realtime bursts so initial 1700-file backfill streams smoothly without stalling heartbeat
+    backlog=len(changed_files)>24
+    batch_files=changed_files[-24:] if backlog else changed_files
+    queued=scan_nexus(source,outbox,device,only_files=batch_files) if batch_files else 0
+    if not backlog:
+        if len(_AG_SEEN_STAT)>=_AG_SEEN_MAX and cache_key not in _AG_SEEN_STAT:
+            _AG_SEEN_STAT.pop(next(iter(_AG_SEEN_STAT)),None)
+        _AG_SEEN_STAT[cache_key]=current_stats
+    return {'queued':queued,'native_message_at':latest_iso,'scan_backlog':backlog}
+
 def scan(source,outbox,device,limit=500):
     if source.get('content_policy')=='excluded':return {'queued':0}
     if source.get('agent')=='antigravity':return _scan_antigravity_realtime(source,outbox,device)
+    if source.get('agent')=='nexus':return _scan_nexus_realtime(source,outbox,device)
     if source.get('agent')!='hermes':return {'queued':0}
     root=Path(source['root']).expanduser().resolve();root=root/'state.db' if root.is_dir() else root
     locator='realtime-messages-v1';prior=outbox.cursor(source['id'],locator)

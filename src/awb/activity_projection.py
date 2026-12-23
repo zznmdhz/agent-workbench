@@ -22,7 +22,7 @@ from .query_model import _cache_dir, catalog_watermark
 
 RULES_VERSION = 'activity-v1'
 _VERSION = 1
-_AGENTS = ('codex', 'claude', 'hermes', 'antigravity')
+_AGENTS = ('codex', 'claude', 'hermes', 'antigravity', 'nexus')
 _REGISTRY: dict[str, 'ActivityProjection'] = {}
 _REGISTRY_LOCK = Lock()
 

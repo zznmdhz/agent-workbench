@@ -257,8 +257,8 @@ export function dayOf(value: string | null | undefined): string {
 
 export function friendlyDeviceName(name?: string | null): string {
   if (!name) return '未知设备'
-  if (/mac-?mini/i.test(name)) return 'Mac mini'
-  if (/macbook-?air/i.test(name) || name === 'Air') return 'MacBook Air'
+  if (name === 'EthandeMac-Mini.local') return 'Mac mini'
+  if (name === 'EthandeMacBook-Air-320.local' || name === 'Air') return 'MacBook Air'
   return name
 }
 

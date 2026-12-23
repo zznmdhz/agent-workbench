@@ -1,4 +1,15 @@
-# Agent Workbench
+# Agent Workbench (`v0.9.0`)
+
+面向个人自托管的跨 Agent（Codex / Claude / Hermes / Antigravity）用量分析、全历史对话归档、AI FinOps 成本预算与自动化回溯工作台。完整迭代记录见 [CHANGELOG.md](CHANGELOG.md)。
+
+## v0.9.0 核心能力
+
+- **四大统一工作区**：**全局总览**（3 层 Bento 驾驶舱、墙钟活跃时长/Agent 累计时长/并行加速比与环比脉冲）、**对话回溯**（双栏视口锁定 + 轨迹折叠阅读器 + 父子代理树展开 + Turn Minimap）、**自动化回溯**（可选只读桥接，通过 `AWB_NEXUS_DB_PATH` 与 `AWB_NEXUS_URL` 配置）与 **模型与成本**（分周期 AI FinOps 预算、参考定价与 Prompt Cache 节省估算）。
+- **`⌘K` / `Ctrl+K` 全历史瞬时召回**：跨会话标题、`messages_fts` 正文索引、摘要、文件路径与模型亚百毫秒级检索，支持 `Alt+1..4` 视图快捷键与 URL 直链共享状态。
+- **多平台与诚实口径**：支持 Codex、Claude、Hermes、Antigravity 全量本地只读采集与双机数据包同步；严格保留已知下界（`≥`）、未知不补零、未归属披露与深浅双色模式。
+
+---
+
 
 本机多 Agent 用量与会话工作台，当前版本 **v0.8.0**。只读发现 Codex、Claude Code、Hermes 的原始记录，将 Token、对话、用时和文件操作索引归档到自己的 SQLite 底库。无需 Electron，网页直接在浏览器中使用，Windows 本机访问无需密码。
 

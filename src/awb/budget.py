@@ -22,13 +22,14 @@ from . import pricing as pricing_mod
 from .archive_views import _daily_attributed, _range, _usage_cache_context, _usage_point
 from .raw_archive import corrections_signature, usage_range
 
-AGENTS: tuple[str, ...] = ('antigravity', 'hermes', 'codex', 'claude')
+AGENTS: tuple[str, ...] = ('antigravity', 'nexus', 'hermes', 'codex', 'claude')
 _VALID_CURRENCIES = frozenset({'USD', 'CNY'})
 _VALID_ACCOUNTING_MODES = frozenset({'equivalent_api', 'actual_billing'})
 _VALID_BILLING_MODES = frozenset({'subscription', 'api'})
 
 _DEFAULT_AGENT_BILLING: dict[str, str] = {
     'antigravity': 'subscription',
+    'nexus': 'subscription',
     'hermes': 'api',
     'codex': 'subscription',
     'claude': 'subscription',

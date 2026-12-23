@@ -7,14 +7,13 @@ import {
   fmtCompact,
   fmtMoney,
   fmtPercent,
-  fmtUsd,
   formatDateTime,
+  formatDuration,
   formatDurationCompact,
   formatRelative,
   formatTimeShort,
   friendlyDeviceName,
   requestCountLabel,
-  sourceStatusLabel,
 } from '../api'
 import {
   buildOverviewCsv,
@@ -31,15 +30,19 @@ import {
   type Activity,
   type Agent,
   type ArchiveStatus,
+  type BudgetCurrency,
   type BudgetLimitStatus,
   type BudgetStatus,
   type DashboardTab,
   type Freshness,
   type HeatView,
+  type ModelsCostSubView,
+  type OverviewPulse,
   type OverviewSession,
   type ProjectionMeta,
   type SessionCounts,
   type SessionJumpTarget,
+  type TimeCell,
   type Trend,
   type Usage,
 } from '../types'
@@ -59,9 +62,37 @@ function budgetStatusMeta(status: BudgetLimitStatus): { label: string; tone: str
   }
 }
 
+function PulseDelta({
+  pct,
+  pp,
+  title,
+}: {
+  pct?: number | null
+  pp?: number | null
+  title?: string
+}) {
+  const val = pp !== undefined ? pp : pct
+  const isPp = pp !== undefined
+  if (val === null || val === undefined || !Number.isFinite(val)) return null
+  const dir = Math.abs(val) < 0.05 ? 'flat' : val > 0 ? 'up' : 'down'
+  const arrow = dir === 'up' ? '↑' : dir === 'down' ? '↓' : '→'
+  const sign = val > 0 ? '+' : ''
+  return (
+    <span
+      className={`awbPulseDelta is-${dir} tnum`}
+      title={title || '与上一等长周期环比变化'}
+    >
+      {arrow} {sign}
+      {val.toFixed(1)}
+      {isPp ? 'pp' : '%'}
+    </span>
+  )
+}
+
 interface OverviewSectionProps {
   data: Usage | null
   activity: Activity | null
+  pulse: OverviewPulse | null
   freshness: Freshness | null
   sessionCounts: SessionCounts | null
   projectionMeta: ProjectionMeta | null
@@ -69,6 +100,8 @@ interface OverviewSectionProps {
   start: string
   end: string
   agent: Agent | ''
+  currency: BudgetCurrency
+  fxRate: number
   heatView: HeatView
   heatMetric: 'token' | 'time'
   runtimeExpanded: boolean
@@ -82,9 +115,8 @@ interface OverviewSectionProps {
   onDrillDownGlobal: (day: string, grain: 'day' | 'hour' | 'month') => void
   onInspectDaySessions: (day: string) => void
   onJumpToSession: (target: SessionJumpTarget) => void
-  onJumpToTab: (tab: DashboardTab) => void
+  onJumpToTab: (tab: DashboardTab, subView?: ModelsCostSubView) => void
   budgetStatus?: BudgetStatus | null
-  onOpenBudget?: () => void
 }
 
 function niceMax(value: number): number {
@@ -101,30 +133,90 @@ function shortPeriodLabel(period: string, grain: 'day' | 'week' | 'month'): stri
   return period.slice(5, 10)
 }
 
-function TokenTrendChart({
+type TrendDimension = 'platform' | 'token_comp' | 'runtime' | 'kind'
+
+function MultiDimTrendChart({
   rows,
   grain,
+  activityCells,
+  agentList,
+  activeAgent,
   unattributedTokens,
+  onInspectDay,
+  onFocusDay,
 }: {
   rows: Trend[]
   grain: 'day' | 'week' | 'month'
+  activityCells: TimeCell[]
+  agentList: string[]
+  activeAgent: Agent | ''
   unattributedTokens: number
+  onInspectDay: (day: string) => void
+  onFocusDay: (day: string, grain: 'day' | 'hour' | 'month') => void
 }) {
-  const [chartMode, setChartMode] = useState<'stacked' | 'total'>('stacked')
+  const [dim, setDim] = useState<TrendDimension>(activeAgent ? 'token_comp' : 'platform')
   const [hoverIndex, setHoverIndex] = useState<number | null>(null)
+  const [selectedPeriod, setSelectedPeriod] = useState<string | null>(null)
 
-  const hasData = rows.some(r => r.total_tokens > 0)
+  const effectiveDim: TrendDimension =
+    activeAgent && dim === 'platform' ? 'token_comp' : dim
+
+  // Aggregate activity cells into matching trend periods when runtime mode is active
+  const runtimeByPeriod = useMemo(() => {
+    const map = new Map<string, { wall_ms: number; agent_ms: number; runs: number }>()
+    for (const c of activityCells) {
+      const rawDay = c.period.slice(0, 10)
+      let key = rawDay
+      if (grain === 'month') {
+        key = rawDay.slice(0, 7) + '-01'
+      } else if (grain === 'week' && /^\d{4}-\d{2}-\d{2}$/.test(rawDay)) {
+        const d = new Date(`${rawDay}T12:00:00Z`)
+        const wd = (d.getUTCDay() + 6) % 7
+        d.setUTCDate(d.getUTCDate() - wd)
+        key = d.toISOString().slice(0, 10)
+      }
+      const cur = map.get(key) || { wall_ms: 0, agent_ms: 0, runs: 0 }
+      cur.wall_ms += c.wall_ms || 0
+      cur.agent_ms += c.agent_ms || 0
+      cur.runs += c.runs || 0
+      map.set(key, cur)
+    }
+    return map
+  }, [activityCells, grain])
+
+  const presentAgents = useMemo(() => {
+    const active = agentList.filter(a =>
+      rows.some(r => (r.by_agent?.[a] || 0) > 0),
+    )
+    return active.length > 0 ? active : agentList
+  }, [agentList, rows])
+
   const maxVal = useMemo(() => {
+    if (effectiveDim === 'runtime') {
+      const peakMs = Math.max(
+        0,
+        ...rows.map(r => {
+          const rt = runtimeByPeriod.get(r.period)
+          return Math.max(rt?.agent_ms || 0, rt?.wall_ms || 0)
+        }),
+      )
+      return niceMax(Math.max(60_000, peakMs))
+    }
     const peak = Math.max(0, ...rows.map(r => r.total_tokens))
     return niceMax(peak)
-  }, [rows])
+  }, [rows, effectiveDim, runtimeByPeriod])
 
-  const W = 880
-  const H = 264
+  const hasData =
+    effectiveDim === 'runtime'
+      ? rows.some(r => (runtimeByPeriod.get(r.period)?.agent_ms || 0) > 0)
+      : rows.some(r => r.total_tokens > 0)
+
+  const W = 760
+  const H = 252
   const padL = 56
-  const padR = 18
-  const padT = 18
-  const padB = 34
+  const padR = 16
+  const padT = 16
+  const padB = 32
   const plotW = W - padL - padR
   const plotH = H - padT - padB
 
@@ -135,84 +227,109 @@ function TokenTrendChart({
 
   const count = rows.length
   const slotW = count > 0 ? plotW / count : plotW
-  const barW = Math.max(3, Math.min(28, slotW * 0.68))
-
+  const barW = Math.max(3.5, Math.min(26, slotW * 0.68))
   const xCenter = (i: number) =>
     count <= 1 ? padL + plotW / 2 : padL + (i + 0.5) * slotW
-  const xLine = (i: number) =>
-    count <= 1 ? padL + plotW / 2 : padL + (i / (count - 1)) * plotW
   const yPos = (val: number) => padT + plotH - (Math.max(0, val) / maxVal) * plotH
-
   const tickStep = Math.max(1, Math.ceil(count / 8))
+
   const hovered = hoverIndex !== null ? rows[hoverIndex] : null
-  const hoveredX =
-    hoverIndex !== null ? (chartMode === 'stacked' ? xCenter(hoverIndex) : xLine(hoverIndex)) : 0
+  const hoveredX = hoverIndex !== null ? xCenter(hoverIndex) : 0
   const unitLabel = grain === 'day' ? '日' : grain === 'week' ? '周' : '月'
 
-  const areaPath = useMemo(() => {
-    if (!rows.length) return ''
-    const topPts = rows.map((r, i) => `${xLine(i).toFixed(1)},${yPos(r.total_tokens).toFixed(1)}`)
-    const base = (padT + plotH).toFixed(1)
-    return `M ${xLine(0).toFixed(1)},${base} L ${topPts.join(' L ')} L ${xLine(rows.length - 1).toFixed(1)},${base} Z`
-  }, [rows, maxVal])
-
-  const linePoints = useMemo(
-    () => rows.map((r, i) => `${xLine(i).toFixed(1)},${yPos(r.total_tokens).toFixed(1)}`).join(' '),
-    [rows, maxVal],
+  const selectedRow = useMemo(
+    () => (selectedPeriod ? rows.find(r => r.period === selectedPeriod) || null : null),
+    [rows, selectedPeriod],
   )
 
+  const legendItems = useMemo(() => {
+    if (effectiveDim === 'platform') {
+      return presentAgents.map(a => ({
+        key: a,
+        label: getAgentMeta(a).label === 'Antigravity CLI (Nexus)' ? 'Nexus CLI' : getAgentMeta(a).label,
+        color: getAgentMeta(a).color,
+      }))
+    }
+    if (effectiveDim === 'token_comp') {
+      return [
+        { key: 'fresh', label: '新输入', color: 'var(--tok-fresh)' },
+        { key: 'cache_read', label: '缓存读取', color: 'var(--tok-cache-read)' },
+        { key: 'cache_write', label: '缓存写入', color: 'var(--tok-cache-write)' },
+        { key: 'output', label: '输出', color: 'var(--tok-output)' },
+      ]
+    }
+    if (effectiveDim === 'kind') {
+      return [
+        { key: 'interactive', label: '人工交互', color: 'var(--brand-600)' },
+        { key: 'internal', label: '自动化与子代理', color: 'var(--chart-3)' },
+        { key: 'unknown', label: '来源未明', color: 'var(--ink-faint)' },
+      ]
+    }
+    return [
+      { key: 'wall', label: '墙钟去重活跃时长', color: 'var(--brand-600)' },
+      { key: 'parallel', label: '多任务并发叠加时长', color: 'var(--brand-100)' },
+    ]
+  }, [effectiveDim, presentAgents])
+
   return (
-    <section className="awbCard awbTrendCard" aria-label="Token 趋势分析">
+    <section className="awbCard awbBentoTrendCard" aria-label="多维趋势分析">
       <div className="awbCardHead">
         <div>
-          <h3>Token 处理趋势（按{unitLabel}）</h3>
+          <h3>多维趋势脉冲（按{unitLabel}）</h3>
           <p>
-            仅纳入原生边界可确定归属该时间格的用量；支持切换构成堆叠与总量趋势
-            {unattributedTokens > 0 && (
-              <span className="awbInlineWarn">
+            点击任意柱体可非破坏性检视当日指标或一键回溯对话
+            {unattributedTokens > 0 && effectiveDim !== 'runtime' && (
+              <span className="awbMutedText">
                 {' '}
-                · 另有 {fmtCompact(unattributedTokens)} Token 跨格计入总量
+                · 跨格未摊分 {fmtCompact(unattributedTokens)} Tok
               </span>
             )}
           </p>
         </div>
-        <div className="awbSegmented" role="group" aria-label="趋势图表模式">
+        <div className="awbSegmented" role="group" aria-label="趋势拆解维度">
+          {!activeAgent && (
+            <button
+              type="button"
+              className={effectiveDim === 'platform' ? 'is-active' : ''}
+              onClick={() => setDim('platform')}
+            >
+              按平台
+            </button>
+          )}
           <button
             type="button"
-            className={chartMode === 'stacked' ? 'is-active' : ''}
-            aria-pressed={chartMode === 'stacked'}
-            onClick={() => setChartMode('stacked')}
+            className={effectiveDim === 'token_comp' ? 'is-active' : ''}
+            onClick={() => setDim('token_comp')}
           >
-            构成堆叠
+            Token 构成
           </button>
           <button
             type="button"
-            className={chartMode === 'total' ? 'is-active' : ''}
-            aria-pressed={chartMode === 'total'}
-            onClick={() => setChartMode('total')}
+            className={effectiveDim === 'runtime' ? 'is-active' : ''}
+            onClick={() => setDim('runtime')}
           >
-            总量趋势
+            时间消耗
+          </button>
+          <button
+            type="button"
+            className={effectiveDim === 'kind' ? 'is-active' : ''}
+            onClick={() => setDim('kind')}
+          >
+            人工 vs 自动
           </button>
         </div>
       </div>
 
       {!hasData ? (
-        <div className="awbEmptyChart">所选时间范围内暂无可按{unitLabel}归属的用量记录</div>
+        <div className="awbEmptyChart">所选时间范围内暂无可按{unitLabel}归属的记录</div>
       ) : (
         <div className="awbChartStage" onPointerLeave={() => setHoverIndex(null)}>
           <svg
             className="awbSvgChart"
             viewBox={`0 0 ${W} ${H}`}
             role="img"
-            aria-label={`按${unitLabel}统计的 Token 处理趋势图`}
+            aria-label={`按${unitLabel}统计的多维趋势图`}
           >
-            <defs>
-              <linearGradient id="awbTotalGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="var(--chart-1)" stopOpacity="0.24" />
-                <stop offset="100%" stopColor="var(--chart-1)" stopOpacity="0.01" />
-              </linearGradient>
-            </defs>
-
             {yTicks.map((tick, idx) => (
               <g key={idx}>
                 <line
@@ -229,74 +346,92 @@ function TokenTrendChart({
                   textAnchor="end"
                   className="awbAxisText"
                 >
-                  {tick.value === 0 ? '0' : fmtCompact(tick.value)}
+                  {tick.value === 0
+                    ? '0'
+                    : effectiveDim === 'runtime'
+                      ? formatDurationCompact(tick.value)
+                      : fmtCompact(tick.value)}
                 </text>
               </g>
             ))}
 
-            {chartMode === 'stacked' ? (
-              <g>
-                {rows.map((row, i) => {
-                  const cx = xCenter(i)
-                  const x = cx - barW / 2
-                  const segs = [
+            <g>
+              {rows.map((row, i) => {
+                const cx = xCenter(i)
+                const x = cx - barW / 2
+                let segs: { val: number; color: string }[] = []
+
+                if (effectiveDim === 'platform') {
+                  segs = presentAgents.map(a => ({
+                    val: row.by_agent?.[a] || 0,
+                    color: getAgentMeta(a).color,
+                  }))
+                } else if (effectiveDim === 'token_comp') {
+                  segs = [
                     { val: row.fresh_input_tokens, color: 'var(--tok-fresh)' },
                     { val: row.cached_input_tokens, color: 'var(--tok-cache-read)' },
                     { val: row.cache_creation_tokens, color: 'var(--tok-cache-write)' },
                     { val: row.output_tokens, color: 'var(--tok-output)' },
                   ]
-                  let acc = 0
-                  const isHovered = hoverIndex === i
-                  return (
-                    <g key={row.period} opacity={hoverIndex !== null && !isHovered ? 0.55 : 1}>
-                      {segs.map((seg, sIdx) => {
-                        if (seg.val <= 0) return null
-                        const yBottom = yPos(acc)
-                        acc += seg.val
-                        const yTop = yPos(acc)
-                        const h = Math.max(0.8, yBottom - yTop)
-                        return (
-                          <rect
-                            key={sIdx}
-                            x={x}
-                            y={yTop}
-                            width={barW}
-                            height={h}
-                            rx={sIdx === 3 ? 2 : 0}
-                            fill={seg.color}
-                          />
-                        )
-                      })}
-                    </g>
-                  )
-                })}
-              </g>
-            ) : (
-              <g>
-                <path d={areaPath} fill="url(#awbTotalGrad)" />
-                <polyline
-                  points={linePoints}
-                  fill="none"
-                  stroke="var(--chart-1)"
-                  strokeWidth="2.4"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-                {rows.map((row, i) =>
-                  row.total_tokens > 0 && (rows.length <= 32 || hoverIndex === i) ? (
-                    <circle
-                      key={row.period}
-                      cx={xLine(i)}
-                      cy={yPos(row.total_tokens)}
-                      r={hoverIndex === i ? 5 : 2.8}
-                      fill={hoverIndex === i ? 'var(--chart-1)' : 'var(--bg-surface)'}
-                      stroke="var(--chart-1)"
-                      strokeWidth="2"
-                    />
-                  ) : null,
-                )}
-              </g>
-            )}
+                } else if (effectiveDim === 'kind') {
+                  segs = [
+                    { val: row.by_kind?.interactive || 0, color: 'var(--brand-600)' },
+                    { val: row.by_kind?.internal || 0, color: 'var(--chart-3)' },
+                    { val: row.by_kind?.unknown || 0, color: 'var(--ink-faint)' },
+                  ]
+                } else {
+                  const rt = runtimeByPeriod.get(row.period)
+                  const wall = rt?.wall_ms || 0
+                  const extraParallel = Math.max(0, (rt?.agent_ms || 0) - wall)
+                  segs = [
+                    { val: wall, color: 'var(--brand-600)' },
+                    { val: extraParallel, color: 'var(--brand-100)' },
+                  ]
+                }
+
+                let acc = 0
+                const isHovered = hoverIndex === i
+                const isSel = selectedPeriod === row.period
+                const nonZeroTopIdx = segs.reduce(
+                  (last, s, idx) => (s.val > 0 ? idx : last),
+                  -1,
+                )
+
+                return (
+                  <g
+                    key={row.period}
+                    opacity={
+                      selectedPeriod
+                        ? isSel
+                          ? 1
+                          : 0.45
+                        : hoverIndex !== null && !isHovered
+                          ? 0.55
+                          : 1
+                    }
+                  >
+                    {segs.map((seg, sIdx) => {
+                      if (seg.val <= 0) return null
+                      const yBottom = yPos(acc)
+                      acc += seg.val
+                      const yTop = yPos(acc)
+                      const h = Math.max(1, yBottom - yTop)
+                      return (
+                        <rect
+                          key={sIdx}
+                          x={x}
+                          y={yTop}
+                          width={barW}
+                          height={h}
+                          rx={sIdx === nonZeroTopIdx ? 2.5 : 0}
+                          fill={seg.color}
+                        />
+                      )
+                    })}
+                  </g>
+                )
+              })}
+            </g>
 
             {hoverIndex !== null && (
               <line
@@ -305,7 +440,7 @@ function TokenTrendChart({
                 x2={hoveredX}
                 y2={padT + plotH}
                 stroke="var(--chart-crosshair)"
-                strokeOpacity="0.4"
+                strokeOpacity="0.36"
                 strokeWidth="1"
                 strokeDasharray="3 3"
                 pointerEvents="none"
@@ -319,12 +454,11 @@ function TokenTrendChart({
                 i === count - 1 ||
                 (i % tickStep === 0 && count - 1 - i >= minGapToEnd)
               if (!showTick) return null
-              const tx = chartMode === 'stacked' ? xCenter(i) : xLine(i)
               return (
                 <text
                   key={`tick-${row.period}`}
-                  x={tx}
-                  y={H - 10}
+                  x={xCenter(i)}
+                  y={H - 9}
                   textAnchor={i === 0 ? 'start' : i === count - 1 ? 'end' : 'middle'}
                   className="awbAxisText"
                 >
@@ -333,100 +467,171 @@ function TokenTrendChart({
               )
             })}
 
-            {rows.map((row, i) => {
-              const hx =
-                chartMode === 'stacked'
-                  ? padL + i * slotW
-                  : i === 0
-                    ? padL
-                    : (xLine(i - 1) + xLine(i)) / 2
-              const hw =
-                chartMode === 'stacked'
-                  ? slotW
-                  : i === 0
-                    ? count > 1
-                      ? (xLine(1) - xLine(0)) / 2
-                      : plotW
-                    : i === count - 1
-                      ? (xLine(i) - xLine(i - 1)) / 2
-                      : (xLine(i + 1) - xLine(i - 1)) / 2
-              return (
-                <rect
-                  key={`hit-${row.period}`}
-                  x={Math.max(padL, hx)}
-                  y={padT}
-                  width={Math.max(4, hw)}
-                  height={plotH}
-                  fill="transparent"
-                  onPointerEnter={() => setHoverIndex(i)}
-                  onPointerMove={() => setHoverIndex(i)}
-                />
-              )
-            })}
+            {rows.map((row, i) => (
+              <rect
+                key={`hit-${row.period}`}
+                x={padL + i * slotW}
+                y={padT}
+                width={Math.max(4, slotW)}
+                height={plotH}
+                fill="transparent"
+                style={{ cursor: 'pointer' }}
+                onPointerEnter={() => setHoverIndex(i)}
+                onPointerMove={() => setHoverIndex(i)}
+                onClick={() =>
+                  setSelectedPeriod(cur => (cur === row.period ? null : row.period))
+                }
+              />
+            ))}
           </svg>
 
           {hovered && hoverIndex !== null && (
             <div
               className="awbChartTooltip"
               style={{
-                left: `${Math.min(76, Math.max(4, (hoveredX / W) * 100))}%`,
+                left: `${Math.min(70, Math.max(4, (hoveredX / W) * 100))}%`,
               }}
             >
               <div className="awbTipTitle">
                 <strong>{hovered.period}</strong>
-                <span className="tnum">{fmt(hovered.total_tokens)} Token</span>
+                <span className="tnum">
+                  {effectiveDim === 'runtime'
+                    ? formatDurationCompact(runtimeByPeriod.get(hovered.period)?.wall_ms || 0)
+                    : `${fmtCompact(hovered.total_tokens)} Tok`}
+                </span>
               </div>
-              <div className="awbTipGrid">
-                <span>
-                  <i style={{ background: 'var(--tok-fresh)' }} />
-                  新输入
-                </span>
-                <b className="tnum">{fmt(hovered.fresh_input_tokens)}</b>
-                <span>
-                  <i style={{ background: 'var(--tok-cache-read)' }} />
-                  缓存读
-                </span>
-                <b className="tnum">{fmt(hovered.cached_input_tokens)}</b>
-                <span>
-                  <i style={{ background: 'var(--tok-cache-write)' }} />
-                  缓存写
-                </span>
-                <b className="tnum">{fmt(hovered.cache_creation_tokens)}</b>
-                <span>
-                  <i style={{ background: 'var(--tok-output)' }} />
-                  输出
-                </span>
-                <b className="tnum">{fmt(hovered.output_tokens)}</b>
-              </div>
+
+              {effectiveDim === 'platform' && (
+                <div className="awbTipGrid">
+                  {presentAgents.map(a => {
+                    const v = hovered.by_agent?.[a] || 0
+                    if (v <= 0) return null
+                    const m = getAgentMeta(a)
+                    return (
+                      <div className="awbTipRowContents" key={a}>
+                        <span>
+                          <i style={{ background: m.color }} />
+                          {m.label === 'Antigravity CLI (Nexus)' ? 'Nexus CLI' : m.label}
+                        </span>
+                        <b className="tnum">{fmtCompact(v)}</b>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+
+              {effectiveDim === 'token_comp' && (
+                <div className="awbTipGrid">
+                  <span>
+                    <i style={{ background: 'var(--tok-fresh)' }} />
+                    新输入
+                  </span>
+                  <b className="tnum">{fmtCompact(hovered.fresh_input_tokens)}</b>
+                  <span>
+                    <i style={{ background: 'var(--tok-cache-read)' }} />
+                    缓存读
+                  </span>
+                  <b className="tnum">{fmtCompact(hovered.cached_input_tokens)}</b>
+                  <span>
+                    <i style={{ background: 'var(--tok-output)' }} />
+                    输出
+                  </span>
+                  <b className="tnum">{fmtCompact(hovered.output_tokens)}</b>
+                </div>
+              )}
+
+              {effectiveDim === 'kind' && (
+                <div className="awbTipGrid">
+                  <span>
+                    <i style={{ background: 'var(--brand-600)' }} />
+                    人工交互
+                  </span>
+                  <b className="tnum">{fmtCompact(hovered.by_kind?.interactive || 0)}</b>
+                  <span>
+                    <i style={{ background: 'var(--chart-3)' }} />
+                    自动化/子代理
+                  </span>
+                  <b className="tnum">{fmtCompact(hovered.by_kind?.internal || 0)}</b>
+                </div>
+              )}
+
+              {effectiveDim === 'runtime' && (() => {
+                const rt = runtimeByPeriod.get(hovered.period)
+                return (
+                  <div className="awbTipGrid">
+                    <span>
+                      <i style={{ background: 'var(--brand-600)' }} />
+                      墙钟去重时长
+                    </span>
+                    <b className="tnum">{formatDuration(rt?.wall_ms || 0)}</b>
+                    <span>
+                      <i style={{ background: 'var(--brand-100)' }} />
+                      Agent 累计执行
+                    </span>
+                    <b className="tnum">{formatDuration(rt?.agent_ms || 0)}</b>
+                  </div>
+                )
+              })()}
+
               <div className="awbTipFoot tnum">
-                <span>
-                  缓存命中{' '}
-                  {hovered.input_tokens > 0
-                    ? fmtPercent(hovered.cached_input_tokens / hovered.input_tokens)
-                    : '—'}
-                </span>
                 <span>调用 {requestCountLabel(hovered)}</span>
+                <span>点击柱体定位</span>
               </div>
             </div>
           )}
 
           <div className="awbLegendRow">
+            {legendItems.map(item => (
+              <span key={item.key}>
+                <i style={{ background: item.color }} />
+                {item.label}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {selectedRow && (
+        <div className="awbInspectBar" role="region" aria-label="选中日期操作条">
+          <div className="awbInspectSummary tnum">
+            <strong>{selectedRow.period}</strong>
             <span>
-              <i style={{ background: 'var(--tok-fresh)' }} />
-              新输入
+              Token <b>{fmtCompact(selectedRow.total_tokens)}</b> · 墙钟时长{' '}
+              <b>
+                {formatDurationCompact(runtimeByPeriod.get(selectedRow.period)?.wall_ms || 0)}
+              </b>{' '}
+              · 调用 <b>{requestCountLabel(selectedRow)}</b>
             </span>
-            <span>
-              <i style={{ background: 'var(--tok-cache-read)' }} />
-              缓存读取
-            </span>
-            <span>
-              <i style={{ background: 'var(--tok-cache-write)' }} />
-              缓存写入
-            </span>
-            <span>
-              <i style={{ background: 'var(--tok-output)' }} />
-              输出 Token
-            </span>
+          </div>
+          <div className="awbInspectActions">
+            <button
+              type="button"
+              className="awbBtnSecondary awbBtnSm"
+              onClick={() => onInspectDay(selectedRow.period.slice(0, 10))}
+            >
+              查看该日对话 →
+            </button>
+            <button
+              type="button"
+              className="awbBtnPrimary awbBtnSm"
+              onClick={() => {
+                onFocusDay(
+                  selectedRow.period.slice(0, 10),
+                  grain === 'month' ? 'month' : 'day',
+                )
+                setSelectedPeriod(null)
+              }}
+            >
+              聚焦该时段
+            </button>
+            <button
+              type="button"
+              className="awbIconBtn"
+              onClick={() => setSelectedPeriod(null)}
+              aria-label="关闭"
+            >
+              ×
+            </button>
           </div>
         </div>
       )}
@@ -437,6 +642,7 @@ function TokenTrendChart({
 export function OverviewSection({
   data,
   activity,
+  pulse,
   freshness,
   sessionCounts,
   projectionMeta,
@@ -444,6 +650,8 @@ export function OverviewSection({
   start,
   end,
   agent,
+  currency,
+  fxRate,
   heatView,
   heatMetric,
   runtimeExpanded,
@@ -459,15 +667,16 @@ export function OverviewSection({
   onJumpToSession,
   onJumpToTab,
   budgetStatus = null,
-  onOpenBudget,
 }: OverviewSectionProps) {
   const summary = data?.summary
   const sources = data?.sources || {}
   const agentList = useMemo(() => orderedAgents(Object.keys(sources)), [sources])
 
-  const [anomalyTab, setAnomalyTab] = useState<'high_context' | 'low_cache'>('high_context')
-  const [anomaliesOpen, setAnomaliesOpen] = useState(true)
-  const [showUnpricedList, setShowUnpricedList] = useState(false)
+  const [streamTab, setStreamTab] = useState<'recent' | 'nexus' | 'anomalies'>('recent')
+  const [diagSubTab, setDiagSubTab] = useState<'top_tokens' | 'high_context' | 'low_cache'>(
+    'top_tokens',
+  )
+  const [showProvenance, setShowProvenance] = useState(false)
   const [copiedReport, setCopiedReport] = useState(false)
 
   const deviceNameMap = useMemo(() => {
@@ -505,13 +714,17 @@ export function OverviewSection({
     )
   }, [agent, agentList, sources])
 
+  const cost = data?.cost ?? null
+  const effectiveFx = cost?.fx_usd_to_cny || budgetStatus?.fx_usd_to_cny || fxRate || 7.25
+  const money = (usd: number | null | undefined, fallback = '—') =>
+    fmtMoney(usd, currency, effectiveFx, fallback)
+
   const qualityIssuesCount =
     (data?.unattributed_tokens ? 1 : 0) +
     (data?.unallocated_usage?.length ? 1 : 0) +
     (summary?.request_count_unknown_rows ? 1 : 0) +
     (missingCacheTotal > 0 ? 1 : 0) +
-    agentList.filter(k => (sources[k]?.partial_rows || 0) > 0 || (sources[k]?.counter_intervals || 0) > 0)
-      .length
+    (cost?.unpriced_models?.length ? 1 : 0)
 
   const tokenParts = summary
     ? [
@@ -522,60 +735,50 @@ export function OverviewSection({
       ]
     : []
 
-  const unknownReq = summary?.request_count_unknown_rows || 0
-  const avgPerCall = summary
-    ? avgTokensPerCall(summary.total_tokens, summary.requests, unknownReq)
-    : '—'
   const cacheRate = summary?.cache_hit_rate ?? null
+  const comp = pulse?.comparison ?? null
+
+  // Pillar 2: Time Consumption
+  const rtSummary = activity?.summary
+  const parallelism =
+    rtSummary && rtSummary.wall_ms > 0 ? rtSummary.agent_ms / rtSummary.wall_ms : null
+  const verifiedRatio =
+    rtSummary && rtSummary.agent_ms > 0 ? rtSummary.verified_ms / rtSummary.agent_ms : null
+
+  // Pillar 3: Conversations & Interactive vs Automated split
   const desktopCreated = sessionCounts
     ? (sessionCounts.interactive_sources.desktop || 0) +
       (sessionCounts.interactive_sources.gui || 0)
     : 0
-
   const kindBreakdown = data?.kind_breakdown ?? null
-  const kindItems = useMemo(() => {
-    if (!kindBreakdown) return []
-    const raw = [
-      {
-        key: 'interactive' as const,
-        label: '人工交互',
-        sub: 'interactive',
-        color: 'var(--brand-600)',
-        row: kindBreakdown.interactive,
-      },
-      {
-        key: 'internal' as const,
-        label: '后台子任务',
-        sub: 'internal',
-        color: 'var(--chart-3)',
-        row: kindBreakdown.internal,
-      },
-      {
-        key: 'unknown' as const,
-        label: '来源未明',
-        sub: 'unknown',
-        color: 'var(--ink-faint)',
-        row: kindBreakdown.unknown,
-      },
-    ].filter(item => !!item.row)
-    const sumTokens = raw.reduce((acc, item) => acc + (item.row?.total_tokens || 0), 0)
-    return raw.map(item => {
-      const share = sumTokens > 0 ? item.row.total_tokens / sumTokens : 0
-      const hitRate =
-        item.row.input_tokens > 0
-          ? item.row.cached_input_tokens / item.row.input_tokens
-          : null
-      return { ...item, share, hitRate }
-    })
+  const interactiveShare = useMemo(() => {
+    if (!kindBreakdown) return null
+    const inter = kindBreakdown.interactive?.total_tokens || 0
+    const auto = kindBreakdown.internal?.total_tokens || 0
+    const unk = kindBreakdown.unknown?.total_tokens || 0
+    const sum = inter + auto + unk
+    return sum > 0 ? inter / sum : null
   }, [kindBreakdown])
 
-  const cost = data?.cost ?? null
+  // Pillar 4: Nexus Automations & Budget
+  const nxPulse = pulse?.nexus
+  const nxSummary = nxPulse?.summary
+  const nxTaskRuns = nxSummary?.task_runs_total ?? 0
+  const nxTaskOk = nxSummary?.task_runs_succeeded ?? 0
+  const nxTaskFail = nxSummary?.task_runs_failed ?? 0
+  const nxBrainRuns = nxSummary?.brain_runs_total ?? 0
+  const nxDeliverables = nxSummary?.deliverables_count ?? 0
+  const nxSuccessRate = nxTaskRuns > 0 ? nxTaskOk / nxTaskRuns : null
+
   const anomalies = data?.anomalies ?? null
   const highCtxRows = anomalies?.high_context_requests || []
   const lowCacheRows = anomalies?.low_cache_sessions || []
   const highCtxCount = anomalies?.summary?.high_context_count ?? highCtxRows.length
   const lowCacheCount = anomalies?.summary?.low_cache_session_count ?? lowCacheRows.length
   const totalAnomalies = highCtxCount + lowCacheCount
+
+  const recentSessions = pulse?.recent_sessions || []
+  const recentNexusItems = nxPulse?.recent_items || []
 
   function handleExportCsv() {
     if (!data) return
@@ -601,725 +804,461 @@ export function OverviewSection({
 
   return (
     <div className="awbStack">
-      {/* Executive Summary Bar with One-Click Export */}
+      {/* Compact Executive Header with Unified Provenance Popover & Export */}
       <div className="awbOverviewBar">
         <div className="awbOverviewBarLeft">
-          <h2>总览分析</h2>
+          <h2>全局总览</h2>
           <span className="awbMutedText tnum">
             {start} — {end} · {agent ? getAgentMeta(agent).label : '全部平台'}
+            {comp && ` · 环比基准 ${comp.prev_start.slice(5)}–${comp.prev_end.slice(5)}`}
           </span>
         </div>
-        <div className="awbExportGroup" role="group" aria-label="导出总览报表">
-          <button
-            type="button"
-            className="awbBtnSecondary awbBtnSm"
-            disabled={!data}
-            onClick={() => void handleCopyMd()}
-            title="复制 Markdown 格式周报到剪贴板"
-          >
-            {copiedReport ? '✓ 已复制 Markdown' : '复制 Markdown'}
-          </button>
-          <button
-            type="button"
-            className="awbBtnSecondary awbBtnSm"
-            disabled={!data}
-            onClick={handleExportMd}
-            title="下载 Markdown 报表文件"
-          >
-            导出 MD
-          </button>
-          <button
-            type="button"
-            className="awbBtnSecondary awbBtnSm"
-            disabled={!data}
-            onClick={handleExportCsv}
-            title="下载 UTF-8 CSV 报表（Excel/WPS 友好）"
-          >
-            导出 CSV
-          </button>
+
+        <div className="awbOverviewBarRight">
+          <div className="awbPopoverWrap">
+            <button
+              type="button"
+              className={`awbProvenancePill ${qualityIssuesCount > 0 ? 'is-info' : 'is-ok'}`}
+              onClick={() => setShowProvenance(v => !v)}
+              aria-expanded={showProvenance}
+              title="查看数据诚实性口径与边界披露"
+            >
+              <span>
+                {cost?.coverage_ratio != null
+                  ? `定价覆盖 ${fmtPercent(cost.coverage_ratio, 0)}`
+                  : '原生事实口径'}
+              </span>
+              {qualityIssuesCount > 0 && (
+                <em className="tnum">· {qualityIssuesCount} 项说明 ⓘ</em>
+              )}
+            </button>
+            {showProvenance && (
+              <div className="awbPopover awbProvenancePopover" role="dialog" aria-label="数据口径说明">
+                <div className="awbPopoverHead">
+                  <strong>数据口径与诚实边界披露</strong>
+                  <button
+                    type="button"
+                    className="awbIconBtn"
+                    onClick={() => setShowProvenance(false)}
+                    aria-label="关闭"
+                  >
+                    ×
+                  </button>
+                </div>
+                <ul className="awbProvList">
+                  <li>所有指标均源自已归档原生事实，缺失字段不补算，未知调用按 ≥ 下界计。</li>
+                  {projectionMeta && (
+                    <li className="tnum">
+                      当前投影版本：<b>v{projectionMeta.generation}.{projectionMeta.revision}</b>（更新于{' '}
+                      {formatDateTime(projectionMeta.last_success_at)}）。
+                    </li>
+                  )}
+                  {!!data?.unattributed_tokens && (
+                    <li>
+                      跨时间格汇总未摊分 Token：<b className="tnum">{fmt(data.unattributed_tokens)}</b>（已计入总量）。
+                    </li>
+                  )}
+                  {missingCacheTotal > 0 && (
+                    <li>
+                      缺缓存明细原始记录：<b className="tnum">{fmt(missingCacheTotal)}</b> 条。
+                    </li>
+                  )}
+                  {!!summary?.request_count_unknown_rows && (
+                    <li>
+                      缺原生调用计数的汇总行：<b className="tnum">{fmt(summary.request_count_unknown_rows)}</b> 项。
+                    </li>
+                  )}
+                  {!!cost?.unpriced_models?.length && (
+                    <li>
+                      未登记单价模型（不按 0 充数）：<b className="tnum">{cost.unpriced_models.length}</b> 个（
+                      {cost.unpriced_models.slice(0, 4).join(', ')}
+                      {cost.unpriced_models.length > 4 ? '…' : ''}）。
+                    </li>
+                  )}
+                  {!!activity?.source?.unknown_turn_boundaries && (
+                    <li>
+                      缺轮次结束标记记录：<b className="tnum">{fmt(activity.source.unknown_turn_boundaries)}</b> 条。
+                    </li>
+                  )}
+                </ul>
+              </div>
+            )}
+          </div>
+
+          <div className="awbExportGroup" role="group" aria-label="导出总览报表">
+            <button
+              type="button"
+              className="awbBtnSecondary awbBtnSm"
+              disabled={!data}
+              onClick={() => void handleCopyMd()}
+            >
+              {copiedReport ? '✓ 已复制 MD' : '复制 MD'}
+            </button>
+            <button
+              type="button"
+              className="awbBtnSecondary awbBtnSm"
+              disabled={!data}
+              onClick={handleExportMd}
+            >
+              导出 MD
+            </button>
+            <button
+              type="button"
+              className="awbBtnSecondary awbBtnSm"
+              disabled={!data}
+              onClick={handleExportCsv}
+            >
+              CSV
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* 4 Executive KPI Cards */}
-      <section className="awbKpiGrid" aria-label="核心分析指标">
+      {/* Layer 1: 4 Balanced Pillar KPIs (Token & Spend | Runtime & Parallelism | Conversations | Automations & Budget) */}
+      <section className="awbKpiGrid" aria-label="四大核心全局指标">
+        {/* Pillar 1: Token & Equivalent Spend */}
         <article className="awbKpiCard awbKpiPrimary">
           <div className="awbKpiLabel">
-            <span>总处理 Token</span>
-            <small className="tnum">
-              {start} — {end}
-            </small>
+            <span>总处理 Token &amp; 算力价值</span>
+            <PulseDelta pct={comp?.tokens_pct} />
           </div>
-          <div className="awbKpiValue tnum">
-            {summary ? fmtCompact(summary.total_tokens) : loading ? '…' : '—'}
-          </div>
-          <div className="awbKpiSub tnum">
-            {summary ? `精确 ${fmt(summary.total_tokens)} Token` : '正在读取底库投影…'}
-          </div>
-          {summary && (
-            <>
-              <div
-                className="awbProportionBar"
-                role="img"
-                aria-label={tokenParts.map(p => `${p.label} ${fmt(p.value)}`).join('，')}
-              >
-                {tokenParts.map(p => {
-                  const pct = summary.total_tokens > 0 ? (p.value / summary.total_tokens) * 100 : 0
-                  if (pct <= 0) return null
-                  return (
-                    <span
-                      key={p.key}
-                      style={{ width: `${pct}%`, background: p.color }}
-                      title={`${p.label}：${fmt(p.value)}（${pct.toFixed(1)}%）`}
-                    />
-                  )
-                })}
-              </div>
-              <div className="awbKpiMiniGrid">
-                {tokenParts.map(p => (
-                  <div key={p.key}>
-                    <span>
-                      <i style={{ background: p.color }} />
-                      {p.label}
-                    </span>
-                    <b className="tnum">{fmtCompact(p.value)}</b>
-                  </div>
-                ))}
-              </div>
-            </>
-          )}
-        </article>
-
-        <article className="awbKpiCard">
-          <div className="awbKpiLabel">
-            <span>缓存效率（Cache Hit Rate）</span>
-            {missingCacheTotal > 0 && (
-              <span className="awbTag is-warn" title={`当前时段有 ${fmt(missingCacheTotal)} 条原始记录缺失缓存字段，不补算`}>
-                缺字段
+          <div className="awbKpiHeroRow">
+            <div className="awbKpiValue tnum">
+              {summary ? fmtCompact(summary.total_tokens) : loading ? '…' : '—'}
+            </div>
+            {cost?.estimated_spend_usd != null && (
+              <span className="awbKpiInlineCost tnum" title="按公开 API 费率折算等效价值">
+                ≈ {money(cost.estimated_spend_usd)}
               </span>
             )}
           </div>
-          <div className="awbKpiValue tnum">
-            {summary ? fmtCacheRate(cacheRate) : loading ? '…' : '—'}
+          {summary && (
+            <div
+              className="awbProportionBar"
+              role="img"
+              aria-label={tokenParts.map(p => `${p.label} ${fmt(p.value)}`).join('，')}
+            >
+              {tokenParts.map(p => {
+                const pct = summary.total_tokens > 0 ? (p.value / summary.total_tokens) * 100 : 0
+                if (pct <= 0) return null
+                return (
+                  <span
+                    key={p.key}
+                    style={{ width: `${pct}%`, background: p.color }}
+                    title={`${p.label}：${fmt(p.value)}（${pct.toFixed(1)}%）`}
+                  />
+                )
+              })}
+            </div>
+          )}
+          <div className="awbKpiFoot tnum">
+            <span>
+              缓存命中 <b>{summary ? fmtCacheRate(cacheRate) : '—'}</b>
+            </span>
+            <span>
+              节省 <b>{cost ? money(cost.cache_savings_usd) : '—'}</b>
+            </span>
+          </div>
+        </article>
+
+        {/* Pillar 2: Total Time Consumption (First-Screen Citizen!) */}
+        <article className="awbKpiCard">
+          <div className="awbKpiLabel">
+            <span>整体时间消耗（墙钟活跃）</span>
+            <PulseDelta pct={comp?.wall_ms_pct} />
+          </div>
+          <div className="awbKpiHeroRow">
+            <div className="awbKpiValue tnum">
+              {rtSummary
+                ? formatDurationCompact(rtSummary.wall_ms)
+                : activityLoading
+                  ? '…'
+                  : '—'}
+            </div>
+            {parallelism !== null && (
+              <span
+                className={`awbTag ${parallelism >= 1.25 ? 'is-ok' : 'is-info'} tnum`}
+                title="累计执行时长 ÷ 墙钟去重时长"
+              >
+                {parallelism.toFixed(2)}× 并行
+              </span>
+            )}
           </div>
           <div className="awbGaugeWrap" aria-hidden="true">
             <div className="awbGaugeTrack">
               <div
                 className="awbGaugeFill"
-                style={{ width: `${Math.min(100, Math.max(0, (cacheRate || 0) * 100))}%` }}
+                style={{ width: `${Math.min(100, Math.max(6, (verifiedRatio || 0) * 100))}%` }}
               />
-            </div>
-            <div className="awbGaugeTicks tnum">
-              <span>0%</span>
-              <span>50%</span>
-              <span>100%</span>
             </div>
           </div>
           <div className="awbKpiFoot tnum">
-            {summary ? (
-              <>
-                <span>缓存读 {fmtCompact(summary.cached_input_tokens)}</span>
-                <span>总输入 {fmtCompact(summary.input_tokens)}</span>
-              </>
-            ) : (
-              <span>缓存读取 ÷ 全部输入</span>
-            )}
+            <span>
+              Agent 累计{' '}
+              <b>{rtSummary ? formatDurationCompact(rtSummary.agent_ms) : '—'}</b>
+            </span>
+            <span>
+              {rtSummary ? `${fmt(rtSummary.runs)} 段运行` : '并行重叠已去重'}
+            </span>
           </div>
         </article>
 
+        {/* Pillar 3: Overall Conversations & Human-vs-Auto Split */}
         <article className="awbKpiCard">
           <div className="awbKpiLabel">
-            <span>模型调用与单次均耗</span>
-            {unknownReq > 0 && (
-              <span className="awbTag is-warn" title={`另有 ${fmt(unknownReq)} 项缺调用计数或跨边界`}>
-                下界值
-              </span>
-            )}
-          </div>
-          <div className="awbKpiDual">
-            <div>
-              <div className="awbKpiValue tnum">
-                {summary ? requestCountLabel(summary) : loading ? '…' : '—'}
-              </div>
-              <small>已知 API 调用</small>
-            </div>
-            <div className="awbKpiDivider" />
-            <div>
-              <div className="awbKpiValueSecondary tnum">{avgPerCall}</div>
-              <small>单次均耗 Token</small>
-            </div>
-          </div>
-          <p className="awbKpiNote">
-            {unknownReq > 0
-              ? `另有 ${fmt(unknownReq)} 项缺调用计数或跨日期（不补 0，不计算均值）。`
-              : '按原生 API 调用计入（含后台与辅助模型调用，非人工提问轮次）。'}
-          </p>
-        </article>
-
-        <article className="awbKpiCard">
-          <div className="awbKpiLabel">
-            <span>新增顶层对话</span>
+            <span>整体对话与交互脉搏</span>
             <button
               type="button"
               className="awbLinkBtn"
               onClick={() => onJumpToTab('sessions')}
             >
-              浏览会话 →
+              回溯对话 →
             </button>
           </div>
-          <div className="awbKpiValue tnum">
-            {sessionCounts ? fmt(sessionCounts.created.interactive) : '—'}
+          <div className="awbKpiHeroRow">
+            <div className="awbKpiValue tnum">
+              {sessionCounts ? fmt(sessionCounts.created.interactive) : '—'}
+            </div>
+            <PulseDelta pct={comp?.interactive_sessions_pct} />
+            <small className="awbMutedText">场新建顶层对话</small>
           </div>
-          {sessionCounts ? (
+          {interactiveShare !== null && (
+            <div className="awbProportionBar" title="人工交互 vs 后台子任务 Token 占比">
+              <span
+                style={{
+                  width: `${Math.max(3, interactiveShare * 100)}%`,
+                  background: 'var(--brand-600)',
+                }}
+              />
+              <span
+                style={{
+                  width: `${Math.max(3, (1 - interactiveShare) * 100)}%`,
+                  background: 'var(--chart-3)',
+                }}
+              />
+            </div>
+          )}
+          <div className="awbKpiFoot tnum">
+            <span>
+              活跃有记录 <b>{fmt(data?.session_count || 0)}</b>
+            </span>
+            <span>
+              桌面 <b>{fmt(desktopCreated)}</b> · 人工占比{' '}
+              <b>{interactiveShare !== null ? fmtPercent(interactiveShare, 0) : '—'}</b>
+            </span>
+          </div>
+        </article>
+
+        {/* Pillar 4: Nexus Automations & Budget Pulse */}
+        <article className="awbKpiCard">
+          {(pulse === null || nxPulse?.available) && (!agent || agent === 'nexus') ? (
             <>
-              <div className="awbMiniChips tnum">
-                <span>桌面 {fmt(desktopCreated)}</span>
-                <span>后台 {fmt(sessionCounts.created.internal)}</span>
-                <span>未明 {fmt(sessionCounts.created.unknown)}</span>
+              <div className="awbKpiLabel">
+                <span>Nexus 自动化与后台产出</span>
+                <button
+                  type="button"
+                  className="awbLinkBtn"
+                  onClick={() => onJumpToTab('nexus')}
+                >
+                  自动化回溯 →
+                </button>
               </div>
-              <p className="awbKpiNote">
-                {sessionCounts.undated_historical_records > 0
-                  ? `另有 ${fmt(sessionCounts.undated_historical_records)} 条历史记录缺创建时间，未分配本期；不按模型筛选。`
-                  : '按原生创建时间归属；不把子任务当顶层窗口，后台 Token 仍计入总量。'}
-              </p>
+              <div className="awbKpiHeroRow">
+                <div className="awbKpiValue tnum">
+                  {pulse === null ? '…' : fmt(nxTaskRuns)}
+                </div>
+                <small className="awbMutedText">次任务执行</small>
+                {nxTaskFail > 0 ? (
+                  <span className="awbTag is-err tnum">{nxTaskFail} 失败</span>
+                ) : nxSuccessRate !== null ? (
+                  <span className="awbTag is-ok tnum">
+                    成功率 {fmtPercent(nxSuccessRate, 0)}
+                  </span>
+                ) : null}
+              </div>
+              <div className="awbMiniChips tnum">
+                <span>大脑巡检 {fmt(nxBrainRuns)}</span>
+                <span>建卡/动作 {fmt(nxSummary?.brain_actions_count || 0)}</span>
+                <span>交付物 {fmt(nxDeliverables)}</span>
+              </div>
+              <div className="awbKpiFoot tnum">
+                {budgetStatus ? (
+                  <>
+                    <span>
+                      今日花费{' '}
+                      <b>{money(budgetStatus.today.utilized_usd, '$0.00')}</b>
+                    </span>
+                    <button
+                      type="button"
+                      className="awbLinkBtn"
+                      onClick={() => onJumpToTab('models_cost', 'cost')}
+                    >
+                      本月 {money(budgetStatus.month.utilized_usd, '$0.00')} →
+                    </button>
+                  </>
+                ) : (
+                  <span>点击查看任务卷宗、跳过理由与交付成果</span>
+                )}
+              </div>
             </>
           ) : (
-            <p className="awbKpiNote">正在读取原生创建时间与来源分类…</p>
+            <>
+              <div className="awbKpiLabel">
+                <span>模型调用与预算状态</span>
+                <button
+                  type="button"
+                  className="awbLinkBtn"
+                  onClick={() => onJumpToTab('models_cost', 'cost')}
+                >
+                  成本中心 →
+                </button>
+              </div>
+              <div className="awbKpiDual">
+                <div>
+                  <div className="awbKpiValue tnum">
+                    {summary ? requestCountLabel(summary) : '—'}
+                  </div>
+                  <small>已知 API 调用</small>
+                </div>
+                <div className="awbKpiDivider" />
+                <div>
+                  <div className="awbKpiValueSecondary tnum">
+                    {summary
+                      ? avgTokensPerCall(
+                          summary.total_tokens,
+                          summary.requests,
+                          summary.request_count_unknown_rows || 0,
+                        )
+                      : '—'}
+                  </div>
+                  <small>单次均耗 Tok</small>
+                </div>
+              </div>
+              <div className="awbKpiFoot tnum">
+                {budgetStatus ? (
+                  <>
+                    <span>今日 {money(budgetStatus.today.utilized_usd, '$0.00')}</span>
+                    <span>本月 {money(budgetStatus.month.utilized_usd, '$0.00')}</span>
+                  </>
+                ) : (
+                  <span>按原生 API 调用计入</span>
+                )}
+              </div>
+            </>
           )}
         </article>
       </section>
 
-      {/* P1 Executive Insight Strip: Interactive vs Internal Split + Cost & Cache Savings */}
-      {(kindBreakdown || cost || budgetStatus) && (
-        <section className="awbInsightGrid2" aria-label="归属拆解与等价算力估算">
-          {/* Left Card: Interactive vs Internal Token Split */}
-          <article className="awbCard awbInsightCard">
-            <div className="awbCardHead">
-              <div>
-                <h3>人工对话 vs 后台子任务 · Token 归属拆解</h3>
-                <p>区分人工交互与后台子任务 / Cron 驱动的 Token 消耗占比与缓存效率</p>
-              </div>
-              {kindBreakdown && (
-                <span className="awbPrecisionPill tnum">
-                  共 {fmt(kindItems.reduce((s, x) => s + (x.row.session_count || 0), 0))} 会话
-                </span>
-              )}
-            </div>
+      {/* Layer 2: 12-Col Bento Analytical Canvas (7-col Multi-Dim Trend + 5-col Platform Efficiency Matrix) */}
+      <div className="awbBentoMainGrid">
+        <MultiDimTrendChart
+          rows={data?.trend || []}
+          grain={data?.trend_granularity || 'day'}
+          activityCells={activity?.heatmap || []}
+          agentList={agentList}
+          activeAgent={agent}
+          unattributedTokens={data?.unattributed_tokens || 0}
+          onInspectDay={onInspectDaySessions}
+          onFocusDay={onDrillDownGlobal}
+        />
 
-            {!kindBreakdown ? (
-              <div className="awbEmptyChart">后端暂未返回会话类型 Token 拆解</div>
-            ) : (
-              <>
-                <div
-                  className="awbSplitBar"
-                  role="img"
-                  aria-label={kindItems
-                    .map(k => `${k.label} ${fmtPercent(k.share)}`)
-                    .join('，')}
+        <section className="awbCard awbPlatformMatrixCard" aria-label="平台来源与效率对比">
+          <div className="awbCardHead">
+            <div>
+              <h3>平台分布与时间/算力矩阵</h3>
+              <p>点击任意平台聚焦全局；同屏呈现 Token、墙钟时长与等效成本</p>
+            </div>
+            <button
+              type="button"
+              className="awbLinkBtn"
+              onClick={() => onJumpToTab('models_cost', 'models')}
+            >
+              模型洞察 →
+            </button>
+          </div>
+
+          <div className="awbPlatformMatrixList">
+            {agentList.map(id => {
+              const src = sources[id]
+              if (!src) return null
+              const meta = getAgentMeta(id)
+              const share =
+                totalPlatformTokens > 0 ? src.total_tokens / totalPlatformTokens : 0
+              const hitRate =
+                src.input_tokens > 0 ? src.cached_input_tokens / src.input_tokens : null
+              const agentRuntime = activity?.by_agent?.[id]
+              const agentCost = cost?.by_agent?.[id]
+              const isSelected = agent === id
+              const shortLabel =
+                meta.label === 'Antigravity CLI (Nexus)' ? 'Nexus CLI' : meta.label
+
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  className={`awbPlatformRow${isSelected ? ' is-selected' : ''}`}
+                  aria-pressed={isSelected}
+                  onClick={() => onSelectAgent(isSelected ? '' : id)}
+                  style={{ '--platform-color': meta.color } as React.CSSProperties}
                 >
-                  {kindItems.map(item =>
-                    item.share > 0 ? (
+                  <div className="awbPlatformRowTop">
+                    <div className="awbPlatformName">
                       <span
-                        key={item.key}
-                        style={{
-                          width: `${Math.max(1.2, item.share * 100)}%`,
-                          background: item.color,
-                        }}
-                        title={`${item.label} (${item.sub})：${fmt(item.row.total_tokens)} Token（${fmtPercent(item.share)}）`}
-                      />
-                    ) : null,
-                  )}
-                </div>
-
-                <div className="awbKindCols">
-                  {kindItems.map(item => (
-                    <div key={item.key} className="awbKindCol">
-                      <div className="awbKindColHead">
-                        <span className="awbKindLabel">
-                          <i style={{ background: item.color }} aria-hidden="true" />
-                          <strong>{item.label}</strong>
-                        </span>
-                        <span className="awbKindPct tnum">{fmtPercent(item.share)}</span>
-                      </div>
-                      <div
-                        className="awbKindVal tnum"
-                        title={`精确 ${fmt(item.row.total_tokens)} Token`}
+                        className="awbAgentBadge"
+                        style={{ background: meta.soft, color: meta.ink }}
                       >
-                        {fmtCompact(item.row.total_tokens)}
-                      </div>
-                      <div className="awbKindMeta tnum">
-                        <span>
-                          会话{' '}
-                          <b>
-                            {item.row.session_count != null
-                              ? fmt(item.row.session_count)
-                              : '—'}
-                          </b>
-                        </span>
-                        <span>
-                          缓存 <b>{item.hitRate === null ? '—' : fmtPercent(item.hitRate)}</b>
-                        </span>
-                      </div>
+                        {meta.short}
+                      </span>
+                      <strong>{shortLabel}</strong>
+                      <span className="awbPrecisionPill">{precisionLabel(src.precision)}</span>
                     </div>
-                  ))}
-                </div>
-              </>
-            )}
-          </article>
+                    <div className="awbPlatformRowPrimary tnum">
+                      <strong>{fmtCompact(src.total_tokens)}</strong>
+                      <span>{fmtPercent(share)}</span>
+                    </div>
+                  </div>
 
-          {/* Right Card: Equivalent API Cost & Cache Savings */}
-          <article className="awbCard awbInsightCard">
-            <div className="awbCardHead">
-              <div>
-                <h3>等价算力估算 &amp; 缓存节省</h3>
-                <p>按公开 API 费率折算的参考价值，真实反映 Prompt Cache 成本收益</p>
-              </div>
-              <span className="awbTag is-info">参考估算</span>
-            </div>
-
-            {!cost ? (
-              <div className="awbEmptyChart">当前响应尚未附带算力费用估算</div>
-            ) : (
-              <>
-                <div className="awbCostTrio tnum">
-                  <div className="awbCostItem is-primary">
-                    <small>估算 API 价值</small>
-                    <strong>
-                      {cost.estimated_spend_usd != null
-                        ? fmtUsd(cost.estimated_spend_usd)
-                        : '暂无已定价消耗'}
-                    </strong>
-                    <span>{cost.currency || 'USD'} · 已覆盖模型合计</span>
-                  </div>
-                  <div className="awbCostItem is-savings">
-                    <small>Prompt Cache 节省</small>
-                    <strong>
-                      {cost.cache_savings_usd != null
-                        ? fmtUsd(cost.cache_savings_usd, '—')
-                        : '—'}
-                    </strong>
-                    <span>
-                      {cost.without_cache_usd &&
-                      cost.without_cache_usd > 0 &&
-                      cost.cache_savings_usd != null
-                        ? `节省率 ${fmtPercent(cost.cache_savings_usd / cost.without_cache_usd)}`
-                        : '相比无缓存全量输入'}
-                    </span>
-                  </div>
-                  <div className="awbCostItem">
-                    <small>无缓存原价</small>
-                    <strong className="awbCostMuted">
-                      {cost.without_cache_usd != null
-                        ? fmtUsd(cost.without_cache_usd, '—')
-                        : '—'}
-                    </strong>
-                    <span>若全部按新输入计费</span>
-                  </div>
-                </div>
-
-                <div className="awbCoverageBlock">
-                  <div className="awbCoverageHead tnum">
-                    <span>
-                      已覆盖定价{' '}
-                      <strong>
-                        {cost.coverage_ratio != null ? fmtPercent(cost.coverage_ratio) : '—'}
-                      </strong>
-                    </span>
-                    <small>
-                      已定价 {fmtCompact(cost.priced_tokens)} · 未定价{' '}
-                      {fmtCompact(cost.unpriced_tokens)} Token
-                    </small>
-                  </div>
-                  <div className="awbGaugeTrack" aria-hidden="true">
-                    <div
-                      className="awbGaugeFill"
+                  <div className="awbMiniBar">
+                    <span
                       style={{
-                        width: `${Math.min(100, Math.max(0, (cost.coverage_ratio || 0) * 100))}%`,
+                        width: `${Math.min(100, Math.max(share > 0 ? 1.5 : 0, share * 100))}%`,
+                        background: meta.color,
                       }}
                     />
                   </div>
-                </div>
 
-                {cost.unpriced_models && cost.unpriced_models.length > 0 && (
-                  <div className="awbUnpricedNotice">
-                    <button
-                      type="button"
-                      className="awbUnpricedToggle"
-                      title={cost.unpriced_models.join(', ')}
-                      onClick={() => setShowUnpricedList(v => !v)}
-                      aria-expanded={showUnpricedList}
-                    >
-                      <span className="awbTag is-warn">未登记单价</span>
-                      <span>
-                        另有 <b>{fmt(cost.unpriced_models.length)}</b>{' '}
-                        个未登记单价模型（不计入估算，绝不按 $0 充数）
-                      </span>
-                      <small>{showUnpricedList ? '收起 ▲' : '查看列表 ▼'}</small>
-                    </button>
-                    {showUnpricedList && (
-                      <div className="awbUnpricedChips mono">
-                        {cost.unpriced_models.map(m => (
-                          <span key={m}>{m}</span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {cost.note && <p className="awbFinePrint">{cost.note}</p>}
-              </>
-            )}
-
-            {budgetStatus && (() => {
-              const currency = budgetStatus.config.currency_display || 'USD'
-              const fx = budgetStatus.fx_usd_to_cny || 7.25
-              const hasDayBudget = budgetStatus.today.budget_usd != null && budgetStatus.today.budget_usd > 0
-              const hasMonthBudget = budgetStatus.month.budget_usd != null && budgetStatus.month.budget_usd > 0
-              const primaryScope = hasDayBudget
-                ? {
-                    label: '今日预算',
-                    utilized: budgetStatus.today.utilized_usd,
-                    limit: budgetStatus.today.budget_usd,
-                    ratio: budgetStatus.today.utilization_ratio,
-                    status: budgetStatus.today.status,
-                  }
-                : hasMonthBudget
-                  ? {
-                      label: '本月预算',
-                      utilized: budgetStatus.month.utilized_usd,
-                      limit: budgetStatus.month.budget_usd,
-                      ratio: budgetStatus.month.utilization_ratio,
-                      status: budgetStatus.month.status,
-                    }
-                  : null
-              const secondaryScope =
-                hasDayBudget && hasMonthBudget
-                  ? {
-                      label: '本月',
-                      utilized: budgetStatus.month.utilized_usd,
-                      limit: budgetStatus.month.budget_usd,
-                      ratio: budgetStatus.month.utilization_ratio,
-                      status: budgetStatus.month.status,
-                    }
-                  : null
-              const openBudget = () => {
-                if (onOpenBudget) onOpenBudget()
-                else onJumpToTab('budget')
-              }
-              const badge = primaryScope ? budgetStatusMeta(primaryScope.status) : null
-              return (
-                <div className="awbOverviewBudgetStrip">
-                  <div className="awbOverviewBudgetTop">
-                    <div className="awbOverviewBudgetLeft">
-                      <span className="awbOverviewBudgetTitle">
-                        {primaryScope ? primaryScope.label : '实时预算监控'}
-                      </span>
-                      {badge ? (
-                        <span className={`awbTag ${badge.tone}`}>{badge.label}</span>
-                      ) : (
-                        <button
-                          type="button"
-                          className="awbLinkBtn awbOverviewBudgetCta"
-                          onClick={openBudget}
-                        >
-                          设置日/月预算
-                        </button>
-                      )}
-                      {budgetStatus.alerts.length > 0 && (
-                        <span className="awbTag is-err tnum">
-                          {budgetStatus.alerts.length} 条告警
-                        </span>
-                      )}
-                    </div>
-                    <button type="button" className="awbLinkBtn" onClick={openBudget}>
-                      进入预算与定价 →
-                    </button>
-                  </div>
-
-                  {primaryScope ? (
-                    <div className="awbOverviewBudgetProgress">
-                      <div className="awbOverviewBudgetNums tnum">
-                        <span>
-                          <strong>{fmtMoney(primaryScope.utilized, currency, fx, '$0.00')}</strong>
-                          {' / '}
-                          {fmtMoney(primaryScope.limit, currency, fx, '—')}
-                          {primaryScope.ratio != null && (
-                            <em>（{fmtPercent(primaryScope.ratio, 0)}）</em>
-                          )}
-                        </span>
-                        {secondaryScope && (
-                          <span className="awbMutedText">
-                            {secondaryScope.label}{' '}
-                            {fmtMoney(secondaryScope.utilized, currency, fx, '$0.00')} /{' '}
-                            {fmtMoney(secondaryScope.limit, currency, fx, '—')}
-                          </span>
-                        )}
-                      </div>
-                      <div className="awbBudgetBarTrack" aria-hidden="true">
-                        <div
-                          className={`awbBudgetBarFill is-${primaryScope.status}`}
-                          style={{
-                            width: `${Math.min(100, Math.max(0, (primaryScope.ratio || 0) * 100))}%`,
-                          }}
-                        />
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="awbOverviewBudgetUnset tnum">
-                      <span>
-                        今日消耗 <b>{fmtMoney(budgetStatus.today.utilized_usd, currency, fx, '$0.00')}</b> · 本月累计{' '}
-                        <b>{fmtMoney(budgetStatus.month.utilized_usd, currency, fx, '$0.00')}</b>
-                      </span>
-                    </div>
-                  )}
-
-                  <div className="awbOverviewBudgetFoot tnum">
+                  <div className="awbPlatformRowMetrics tnum">
                     <span>
-                      币种 {currency} · 1 USD ≈ ¥{fx.toFixed(2)}
+                      时长{' '}
+                      <b>
+                        {agentRuntime && agentRuntime.wall_ms > 0
+                          ? formatDurationCompact(agentRuntime.wall_ms)
+                          : '—'}
+                      </b>
                     </span>
                     <span>
-                      官网定价同步：
-                      {budgetStatus.pricing_synced_at
-                        ? `${formatRelative(budgetStatus.pricing_synced_at)}（${formatTimeShort(budgetStatus.pricing_synced_at)}）`
-                        : '尚未同步'}
+                      调用 <b>{requestCountLabel(src)}</b>
+                    </span>
+                    <span>
+                      缓存 <b>{hitRate === null ? '—' : fmtPercent(hitRate, 0)}</b>
+                    </span>
+                    <span>
+                      花费{' '}
+                      <b>
+                        {agentCost?.estimated_spend_usd != null
+                          ? money(agentCost.estimated_spend_usd)
+                          : '—'}
+                      </b>
                     </span>
                   </div>
-                </div>
+                </button>
               )
-            })()}
-          </article>
-        </section>
-      )}
-
-      {/* P1 Abnormal Consumption & Efficiency Diagnostics */}
-      {anomalies && (
-        <section className="awbCard awbAnomalyCard" aria-label="异常消耗与效率诊断">
-          <div className="awbCardHead">
-            <div className="awbAnomalyTitleWrap">
-              <div>
-                <h3>异常消耗与效率诊断</h3>
-                <p className="tnum">
-                  监控单次输入 ≥{fmtCompact(anomalies.summary.high_context_threshold)} 的超长上下文请求，以及累计输入 ≥
-                  {fmtCompact(anomalies.summary.low_cache_min_input)} 且缓存命中 &lt;
-                  {fmtPercent(anomalies.summary.low_cache_threshold, 0)} 的低效会话
-                </p>
-              </div>
-            </div>
-            <div className="awbAnomalyControls">
-              {totalAnomalies === 0 ? (
-                <span className="awbHealthyPill">
-                  <i aria-hidden="true" />
-                  所选时段未发现异常高上下文或低缓存消耗
-                </span>
-              ) : (
-                <>
-                  <div className="awbSegmented" role="tablist" aria-label="异常诊断维度">
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={anomalyTab === 'high_context'}
-                      className={anomalyTab === 'high_context' ? 'is-active' : ''}
-                      onClick={() => {
-                        setAnomalyTab('high_context')
-                        setAnomaliesOpen(true)
-                      }}
-                    >
-                      单次超长上下文 Top
-                      <em className="awbTabCount tnum">{fmt(highCtxCount)}</em>
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={anomalyTab === 'low_cache'}
-                      className={anomalyTab === 'low_cache' ? 'is-active' : ''}
-                      onClick={() => {
-                        setAnomalyTab('low_cache')
-                        setAnomaliesOpen(true)
-                      }}
-                    >
-                      低缓存命中会话预警
-                      <em className="awbTabCount tnum">{fmt(lowCacheCount)}</em>
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    className="awbBtnGhost awbBtnSm"
-                    onClick={() => setAnomaliesOpen(v => !v)}
-                    aria-expanded={anomaliesOpen}
-                  >
-                    {anomaliesOpen ? '收起' : '展开'}
-                  </button>
-                </>
-              )}
-            </div>
+            })}
           </div>
-
-          {totalAnomalies > 0 && anomaliesOpen && (
-            <>
-              {anomalyTab === 'high_context' ? (
-                highCtxRows.length === 0 ? (
-                  <div className="awbEmptyState">
-                    当前时段未触发单次超长上下文（≥{fmtCompact(anomalies.summary.high_context_threshold)}）阈值
-                  </div>
-                ) : (
-                  <div className="awbTableWrap">
-                    <table className="awbTable awbTableCompact">
-                      <thead>
-                        <tr>
-                          <th>平台 / 会话</th>
-                          <th>模型</th>
-                          <th className="num">单次输入</th>
-                          <th className="num">新输入 / 缓存读</th>
-                          <th className="num">缓存命中</th>
-                          <th className="num">发生时间</th>
-                          <th className="num">定位</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {highCtxRows.map((row, idx) => {
-                          const meta = getAgentMeta(row.agent)
-                          return (
-                            <tr
-                              key={`${row.device_id}:${row.agent}:${row.native_id}:${row.occurred_at}:${idx}`}
-                              className="awbClickableRow"
-                              onClick={() =>
-                                onJumpToSession({
-                                  agent: row.agent,
-                                  native_id: row.native_id,
-                                  device_id: row.device_id,
-                                  day: dayOf(row.occurred_at),
-                                  title: row.title,
-                                })
-                              }
-                            >
-                              <td className="awbAnomalySessionCell">
-                                <span
-                                  className="awbAgentDot"
-                                  style={{ background: meta.color }}
-                                  title={meta.label}
-                                />
-                                <span className="awbAnomalyTitle" title={row.title}>
-                                  {row.title || row.native_id}
-                                </span>
-                              </td>
-                              <td className="mono">{row.model}</td>
-                              <td className="num tnum">
-                                <strong className="awbWarnNum">{fmtCompact(row.input_tokens)}</strong>
-                              </td>
-                              <td className="num tnum awbMutedCell">
-                                {fmtCompact(row.fresh_input_tokens)} /{' '}
-                                {fmtCompact(row.cached_input_tokens)}
-                              </td>
-                              <td className="num tnum">
-                                {row.cache_hit_rate === null
-                                  ? '未知'
-                                  : fmtPercent(row.cache_hit_rate)}
-                              </td>
-                              <td className="num tnum awbMutedCell">
-                                {formatTimeShort(row.occurred_at)}
-                              </td>
-                              <td className="num">
-                                <span className="awbRowAction">定位会话 →</span>
-                              </td>
-                            </tr>
-                          )
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                )
-              ) : lowCacheRows.length === 0 ? (
-                <div className="awbEmptyState">
-                  当前时段未发现满足低缓存预警条件的会话
-                </div>
-              ) : (
-                <div className="awbTableWrap">
-                  <table className="awbTable awbTableCompact">
-                    <thead>
-                      <tr>
-                        <th>平台 / 会话</th>
-                        <th>类型</th>
-                        <th className="num">累计输入</th>
-                        <th className="num">新输入 / 缓存读</th>
-                        <th className="num">缓存命中率</th>
-                        <th className="num">调用数</th>
-                        <th className="num">定位</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {lowCacheRows.map((row, idx) => {
-                        const meta = getAgentMeta(row.agent)
-                        return (
-                          <tr
-                            key={`${row.device_id}:${row.agent}:${row.native_id}:${idx}`}
-                            className="awbClickableRow"
-                            onClick={() =>
-                              onJumpToSession({
-                                agent: row.agent,
-                                native_id: row.native_id,
-                                device_id: row.device_id,
-                                day: end,
-                                title: row.title,
-                                session_kind: row.session_kind,
-                              })
-                            }
-                          >
-                            <td className="awbAnomalySessionCell">
-                              <span
-                                className="awbAgentDot"
-                                style={{ background: meta.color }}
-                                title={meta.label}
-                              />
-                              <span className="awbAnomalyTitle" title={row.title}>
-                                {row.title || row.native_id}
-                              </span>
-                            </td>
-                            <td>
-                              <span className="awbMetaChip">
-                                {row.session_kind === 'internal'
-                                  ? '后台'
-                                  : row.session_kind === 'interactive'
-                                    ? '人工'
-                                    : '未明'}
-                              </span>
-                            </td>
-                            <td className="num tnum">
-                              <strong>{fmtCompact(row.input_tokens)}</strong>
-                            </td>
-                            <td className="num tnum awbMutedCell">
-                              {fmtCompact(row.fresh_input_tokens)} /{' '}
-                              {fmtCompact(row.cached_input_tokens)}
-                            </td>
-                            <td className="num tnum">
-                              <span className="awbTag is-err">
-                                {row.cache_hit_rate === null
-                                  ? '未知'
-                                  : fmtPercent(row.cache_hit_rate)}
-                              </span>
-                            </td>
-                            <td className="num tnum">{fmt(row.requests)}</td>
-                            <td className="num">
-                              <span className="awbRowAction">定位会话 →</span>
-                            </td>
-                          </tr>
-                        )
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </>
-          )}
         </section>
-      )}
+      </div>
 
-      {/* Main Interactive Trend Chart */}
-      <TokenTrendChart
-        rows={data?.trend || []}
-        grain={data?.trend_granularity || 'day'}
-        unattributedTokens={data?.unattributed_tokens || 0}
-      />
-
-      {/* Unified Activity Heatmap & Runtime Efficiency Analytical Band */}
+      {/* Unified Activity Heatmap & Runtime Efficiency Band */}
       <HeatmapSection
         usage={data}
         activity={activity}
@@ -1339,210 +1278,83 @@ export function OverviewSection({
         onInspectDaySessions={onInspectDaySessions}
       />
 
-      {/* Platform / Agent Comparison Strip */}
-      {data && (
-        <section className="awbSection" aria-label="平台来源对比">
-          <div className="awbSectionHead">
-            <div>
-              <h2>平台来源与覆盖对比</h2>
-              <p>点击平台卡片即可聚焦筛选全站视图；各平台口径与归属精度独立标注</p>
-            </div>
+      {/* Layer 3: Live Dual-Track Retrospection Stream (Recent Conversations | Recent Nexus | Top & Anomalies) */}
+      <section className="awbCard awbStreamCard" aria-label="全局对话与自动化回溯流">
+        <div className="awbCardHead">
+          <div className="awbSegmented" role="tablist" aria-label="回溯动态流切换">
             <button
               type="button"
-              className="awbLinkBtn"
-              onClick={() => onJumpToTab('models')}
+              role="tab"
+              aria-selected={streamTab === 'recent'}
+              className={streamTab === 'recent' ? 'is-active' : ''}
+              onClick={() => setStreamTab('recent')}
             >
-              深入模型洞察 →
+              <span>最近活跃对话</span>
+              <em className="awbTabCount tnum">{recentSessions.length}</em>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={streamTab === 'nexus'}
+              className={streamTab === 'nexus' ? 'is-active' : ''}
+              onClick={() => setStreamTab('nexus')}
+            >
+              <span>最新 Nexus 自动化</span>
+              <em className="awbTabCount tnum">{recentNexusItems.length}</em>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={streamTab === 'anomalies'}
+              className={streamTab === 'anomalies' ? 'is-active' : ''}
+              onClick={() => setStreamTab('anomalies')}
+            >
+              <span>高消耗排行 &amp; 效率诊断</span>
+              {totalAnomalies > 0 && (
+                <span className="awbTag is-warn tnum">{totalAnomalies} 预警</span>
+              )}
             </button>
           </div>
-          <div className="awbPlatformGrid">
-            {agentList.map(id => {
-              const src = sources[id]
-              if (!src) return null
-              const meta = getAgentMeta(id)
-              const share =
-                totalPlatformTokens > 0 ? src.total_tokens / totalPlatformTokens : 0
-              const hitRate =
-                src.input_tokens > 0 ? src.cached_input_tokens / src.input_tokens : null
-              const agentRuntime = activity?.by_agent?.[id]
-              const agentCost = cost?.by_agent?.[id]
-              const isSelected = agent === id
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  className={`awbPlatformCard${isSelected ? ' is-selected' : ''}`}
-                  aria-pressed={isSelected}
-                  onClick={() => onSelectAgent(isSelected ? '' : id)}
-                  style={{ '--platform-color': meta.color } as React.CSSProperties}
-                >
-                  <div className="awbPlatformHead">
-                    <div className="awbPlatformName">
-                      <span
-                        className="awbAgentBadge"
-                        style={{ background: meta.soft, color: meta.ink }}
-                      >
-                        {meta.short}
-                      </span>
-                      <strong>{meta.label}</strong>
-                    </div>
-                    <span className="awbPrecisionPill">{precisionLabel(src.precision)}</span>
-                  </div>
 
-                  <div className="awbPlatformMetric">
-                    <strong className="tnum">{fmtCompact(src.total_tokens)}</strong>
-                    <span className="tnum">{fmtPercent(share)}</span>
-                  </div>
-                  <div className="awbMiniBar">
-                    <span
-                      style={{
-                        width: `${Math.min(100, share * 100)}%`,
-                        background: meta.color,
-                      }}
-                    />
-                  </div>
-
-                  <dl className="awbPlatformStats tnum">
-                    <div>
-                      <dt>调用</dt>
-                      <dd>{requestCountLabel(src)}</dd>
-                    </div>
-                    <div>
-                      <dt>缓存命中</dt>
-                      <dd>{hitRate === null ? '—' : fmtPercent(hitRate)}</dd>
-                    </div>
-                    <div>
-                      <dt>状态</dt>
-                      <dd>{sourceStatusLabel(src)}</dd>
-                    </div>
-                  </dl>
-
-                  {agentRuntime && (
-                    <div className="awbPlatformRuntimePill tnum">
-                      <span>运行时长</span>
-                      <b>
-                        墙钟 {formatDurationCompact(agentRuntime.wall_ms)} · 累计{' '}
-                        {formatDurationCompact(agentRuntime.agent_ms)}
-                      </b>
-                    </div>
-                  )}
-
-                  {agentCost && agentCost.estimated_spend_usd != null && (
-                    <div className="awbPlatformRuntimePill tnum">
-                      <span>参考估算</span>
-                      <b>
-                        {fmtUsd(agentCost.estimated_spend_usd)}
-                        {agentCost.cache_savings_usd != null && agentCost.cache_savings_usd > 0
-                          ? ` · 省 ${fmtUsd(agentCost.cache_savings_usd)}`
-                          : ''}
-                      </b>
-                    </div>
-                  )}
-
-                  <div className="awbPlatformMeta">
-                    <small className="tnum">
-                      跨度：{dayOf(src.earliest)} 至 {dayOf(src.latest)}
-                    </small>
-                    {!!src.partial_rows && (
-                      <small className="awbMetaWarn" style={{ whiteSpace: 'nowrap' }}>
-                        跨界 {fmt(src.partial_rows)} 项未计入
-                      </small>
-                    )}
-                    {!!((src.missing_cache_read || 0) + (src.missing_cache_write || 0)) && (
-                      <small className="awbMetaWarn">
-                        缺缓存字段：读 {fmt(src.missing_cache_read || 0)} / 写{' '}
-                        {fmt(src.missing_cache_write || 0)}
-                      </small>
-                    )}
-                    {!!src.request_count_unknown_rows && (
-                      <small className="awbMetaWarn">
-                        {fmt(src.request_count_unknown_rows)} 项调用数未知（按 ≥ 下界计）
-                      </small>
-                    )}
-                  </div>
-                </button>
-              )
-            })}
-          </div>
-        </section>
-      )}
-
-      {/* Top Sessions Leaderboard */}
-      <section className="awbCard" aria-label="高消耗会话排行">
-        <div className="awbCardHead">
-          <div>
-            <h3>高消耗会话 Top 8</h3>
-            <p>
-              当前筛选范围内的 Token 消耗主力会话（共 {fmt(data?.session_count || 0)}{' '}
-              个有记录会话）；点击直达会话详情与逐请求明细
-            </p>
-          </div>
           <button
             type="button"
             className="awbLinkBtn"
-            onClick={() => onJumpToTab('sessions')}
+            onClick={() =>
+              onJumpToTab(streamTab === 'nexus' ? 'nexus' : 'sessions')
+            }
           >
-            打开会话浏览器 →
+            {streamTab === 'nexus' ? '打开 Nexus 自动化中心 →' : '打开完整对话工作台 →'}
           </button>
         </div>
 
-        {topSessions.length === 0 ? (
-          <div className="awbEmptyState">
-            {loading ? '正在加载高消耗会话…' : '当前筛选范围暂无会话用量记录'}
-          </div>
-        ) : (
-          <div className="awbTableWrap">
-            <table className="awbTable">
-              <thead>
-                <tr>
-                  <th style={{ width: '40px' }}>#</th>
-                  <th>会话标题</th>
-                  <th>平台</th>
-                  <th>设备</th>
-                  <th className="num">处理 Token</th>
-                  <th className="num">缓存命中</th>
-                  <th className="num">调用</th>
-                  <th className="num">最近活动</th>
-                  <th className="num" style={{ width: '88px' }}>
-                    操作
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {topSessions.map((row, idx) => {
+        {/* Stream Tab 1: Recent Active Conversations (Directly fulfills Goal 1!) */}
+        {streamTab === 'recent' && (
+          <>
+            {recentSessions.length === 0 ? (
+              <div className="awbEmptyState">
+                {loading ? '正在读取最近活跃对话…' : '所选区间内暂无顶层对话记录'}
+              </div>
+            ) : (
+              <div className="awbStreamGrid">
+                {recentSessions.map(row => {
                   const meta = getAgentMeta(row.agent)
-                  const hitRate =
-                    row.input_tokens > 0
-                      ? row.cached_input_tokens / row.input_tokens
-                      : null
-                  const barPct = (row.total_tokens / maxSessionTokens) * 100
                   return (
-                    <tr
+                    <article
                       key={`${row.device_id}:${row.agent}:${row.native_id}`}
-                      className="awbClickableRow"
+                      className="awbStreamItem"
                       onClick={() =>
                         onJumpToSession({
                           agent: row.agent,
                           native_id: row.native_id,
                           device_id: row.device_id,
-                          day: dayOf(row.last_request),
+                          day: dayOf(row.last_at),
                           title: row.title,
                           session_kind: row.session_kind,
+                          inspector_tab: 'conversation',
                         })
                       }
                     >
-                      <td className="tnum awbRankCell">{idx + 1}</td>
-                      <td className="awbTitleCell">
-                        <div className="awbSessionTitleLine" title={row.title}>
-                          {row.title}
-                        </div>
-                        <div className="awbInlineBarTrack">
-                          <span
-                            style={{ width: `${barPct}%`, background: meta.color }}
-                          />
-                        </div>
-                      </td>
-                      <td>
+                      <div className="awbStreamItemTop">
                         <span
                           className="awbAgentChip"
                           style={{ background: meta.soft, color: meta.ink }}
@@ -1550,111 +1362,460 @@ export function OverviewSection({
                           <i style={{ background: meta.color }} />
                           {meta.label}
                         </span>
-                      </td>
-                      <td className="awbMutedCell">
-                        {deviceNameMap.get(row.device_id) || '未知设备'}
-                      </td>
-                      <td className="num tnum">
-                        <strong>{fmt(row.total_tokens)}</strong>
-                      </td>
-                      <td className="num tnum">{hitRate === null ? '—' : fmtPercent(hitRate)}</td>
-                      <td className="num tnum">{requestCountLabel(row)}</td>
-                      <td className="num tnum awbMutedCell">
-                        {formatTimeShort(row.last_request)}
-                      </td>
-                      <td className="num">
-                        <span className="awbRowAction">查看 →</span>
-                      </td>
-                    </tr>
+                        <span className="awbMetaChip">
+                          {friendlyDeviceName(row.device_name) ||
+                            deviceNameMap.get(row.device_id) ||
+                            '本机'}
+                        </span>
+                        {(row.subagent_count || 0) > 0 && (
+                          <span className="awbSubagentBadge tnum">
+                            ↳ {row.subagent_count} 子代理
+                          </span>
+                        )}
+                        <span className="awbCardTime tnum" title={formatDateTime(row.last_at)}>
+                          {formatRelative(row.last_at)}
+                        </span>
+                      </div>
+
+                      <h4 className="awbStreamItemTitle" title={row.title}>
+                        {row.title}
+                      </h4>
+
+                      {row.preview && (
+                        <p className="awbStreamItemPreview">{row.preview}</p>
+                      )}
+
+                      <div className="awbStreamItemFoot tnum">
+                        {row.session_total_tokens != null && (
+                          <span className="awbTokenPill">
+                            {row.session_tokens_partial ? '≥ ' : ''}
+                            {fmtCompact(row.session_total_tokens)} Tok
+                          </span>
+                        )}
+                        {row.agent_ms > 0 && <span>耗时 {formatDurationCompact(row.agent_ms)}</span>}
+                        {row.messages > 0 && <span>{fmt(row.messages)} 消息</span>}
+                        {row.file_count > 0 && <span>{fmt(row.file_count)} 文件</span>}
+                        <span className="awbRowAction" style={{ marginLeft: 'auto' }}>
+                          回溯对话 →
+                        </span>
+                      </div>
+                    </article>
                   )
                 })}
-              </tbody>
-            </table>
+              </div>
+            )}
+          </>
+        )}
+
+        {/* Stream Tab 2: Recent Nexus Automations */}
+        {streamTab === 'nexus' && (
+          <>
+            {!nxPulse?.available ? (
+              <div className="awbEmptyState">
+                当前环境未检测到本机 Nexus 运行库，可切至「Nexus 自动化」查看已归档的 CLI 会话。
+              </div>
+            ) : recentNexusItems.length === 0 ? (
+              <div className="awbEmptyState">所选区间内暂无显著的 Nexus 任务执行或分诊动作</div>
+            ) : (
+              <div className="awbStreamGrid">
+                {recentNexusItems.map(item => {
+                  const isOk =
+                    item.status === 'succeeded' ||
+                    item.status === 'ok' ||
+                    item.status === 'completed'
+                  const isErr =
+                    item.status === 'failed' ||
+                    item.status === 'error' ||
+                    item.status === 'budget_exceeded'
+                  return (
+                    <article
+                      key={`${item.kind}:${item.id}`}
+                      className="awbStreamItem"
+                      onClick={() =>
+                        onJumpToSession({
+                          agent: 'nexus',
+                          native_id: item.awb_session?.native_id || '',
+                          device_id: item.awb_session?.device_id || '',
+                          day: item.occurred_at?.slice(0, 10) || undefined,
+                          title: item.title,
+                          nexus_ref_kind:
+                            item.kind === 'task_run' ? 'task_run' : 'brain_audit',
+                          nexus_ref_id: item.ref_id,
+                        })
+                      }
+                    >
+                      <div className="awbStreamItemTop">
+                        <span
+                          className={`awbTag ${
+                            isErr ? 'is-err' : isOk ? 'is-ok' : 'is-warn'
+                          }`}
+                        >
+                          {item.badge}
+                        </span>
+                        <span className="awbMutedText">{item.subtitle}</span>
+                        <span className="awbCardTime tnum">
+                          {formatRelative(item.occurred_at)}
+                        </span>
+                      </div>
+                      <h4 className="awbStreamItemTitle">{item.title}</h4>
+                      {item.summary && (
+                        <p className="awbStreamItemPreview">{item.summary}</p>
+                      )}
+                      <div className="awbStreamItemFoot tnum">
+                        {item.total_tokens > 0 && (
+                          <span className="awbTokenPill">
+                            {fmtCompact(item.total_tokens)} Tok
+                          </span>
+                        )}
+                        {item.duration_ms > 0 && (
+                          <span>耗时 {formatDurationCompact(item.duration_ms)}</span>
+                        )}
+                        {!!item.deliverables_count && (
+                          <span>{item.deliverables_count} 份交付物</span>
+                        )}
+                        <span className="awbRowAction" style={{ marginLeft: 'auto' }}>
+                          回溯详情 →
+                        </span>
+                      </div>
+                    </article>
+                  )
+                })}
+              </div>
+            )}
+          </>
+        )}
+
+        {/* Stream Tab 3: High Token Leaderboard + Efficiency Anomalies + Budget Strip */}
+        {streamTab === 'anomalies' && (
+          <div className="awbStackSm">
+            {budgetStatus && (() => {
+              const hasDay =
+                budgetStatus.today.budget_usd != null && budgetStatus.today.budget_usd > 0
+              const hasMonth =
+                budgetStatus.month.budget_usd != null && budgetStatus.month.budget_usd > 0
+              const scope = hasDay
+                ? {
+                    label: '今日预算进度',
+                    utilized: budgetStatus.today.utilized_usd,
+                    limit: budgetStatus.today.budget_usd,
+                    ratio: budgetStatus.today.utilization_ratio,
+                    status: budgetStatus.today.status,
+                  }
+                : hasMonth
+                  ? {
+                      label: '本月预算进度',
+                      utilized: budgetStatus.month.utilized_usd,
+                      limit: budgetStatus.month.budget_usd,
+                      ratio: budgetStatus.month.utilization_ratio,
+                      status: budgetStatus.month.status,
+                    }
+                  : null
+              const badge = scope ? budgetStatusMeta(scope.status) : null
+              return (
+                <div className="awbOverviewBudgetStrip">
+                  <div className="awbOverviewBudgetTop">
+                    <div className="awbOverviewBudgetLeft">
+                      <span className="awbOverviewBudgetTitle">
+                        {scope ? scope.label : '实时成本与预算监控'}
+                      </span>
+                      {badge && <span className={`awbTag ${badge.tone}`}>{badge.label}</span>}
+                    </div>
+                    <button
+                      type="button"
+                      className="awbLinkBtn"
+                      onClick={() => onJumpToTab('models_cost', 'cost')}
+                    >
+                      预算与定价设置 →
+                    </button>
+                  </div>
+                  {scope ? (
+                    <div className="awbOverviewBudgetProgress">
+                      <div className="awbOverviewBudgetNums tnum">
+                        <span>
+                          <strong>{money(scope.utilized, '$0.00')}</strong> /{' '}
+                          {money(scope.limit)}
+                        </span>
+                        {scope.ratio != null && <span>{fmtPercent(scope.ratio, 0)}</span>}
+                      </div>
+                      <div className="awbBudgetBarTrack">
+                        <div
+                          className={`awbBudgetBarFill is-${scope.status}`}
+                          style={{
+                            width: `${Math.min(100, Math.max(0, (scope.ratio || 0) * 100))}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="awbOverviewBudgetUnset tnum">
+                      今日 {money(budgetStatus.today.utilized_usd, '$0.00')} · 本月累计{' '}
+                      {money(budgetStatus.month.utilized_usd, '$0.00')}
+                    </div>
+                  )}
+                </div>
+              )
+            })()}
+
+            <div className="awbDiagSubBar">
+              <div className="awbSegmented">
+                <button
+                  type="button"
+                  className={diagSubTab === 'top_tokens' ? 'is-active' : ''}
+                  onClick={() => setDiagSubTab('top_tokens')}
+                >
+                  高消耗会话 Top 8
+                </button>
+                <button
+                  type="button"
+                  className={diagSubTab === 'high_context' ? 'is-active' : ''}
+                  onClick={() => setDiagSubTab('high_context')}
+                >
+                  超长上下文请求
+                  <em className="awbTabCount tnum">{fmt(highCtxCount)}</em>
+                </button>
+                <button
+                  type="button"
+                  className={diagSubTab === 'low_cache' ? 'is-active' : ''}
+                  onClick={() => setDiagSubTab('low_cache')}
+                >
+                  低缓存命中预警
+                  <em className="awbTabCount tnum">{fmt(lowCacheCount)}</em>
+                </button>
+              </div>
+            </div>
+
+            {diagSubTab === 'top_tokens' && (
+              <div className="awbTableWrap">
+                <table className="awbTable awbTableCompact">
+                  <thead>
+                    <tr>
+                      <th style={{ width: '36px' }}>#</th>
+                      <th>会话标题</th>
+                      <th>平台</th>
+                      <th>设备</th>
+                      <th className="num">处理 Token</th>
+                      <th className="num">缓存命中</th>
+                      <th className="num">调用</th>
+                      <th className="num">最近活动</th>
+                      <th className="num">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {topSessions.map((row, idx) => {
+                      const meta = getAgentMeta(row.agent)
+                      const hitRate =
+                        row.input_tokens > 0
+                          ? row.cached_input_tokens / row.input_tokens
+                          : null
+                      const barPct = (row.total_tokens / maxSessionTokens) * 100
+                      return (
+                        <tr
+                          key={`${row.device_id}:${row.agent}:${row.native_id}`}
+                          className="awbClickableRow"
+                          onClick={() =>
+                            onJumpToSession({
+                              agent: row.agent,
+                              native_id: row.native_id,
+                              device_id: row.device_id,
+                              day: dayOf(row.last_request),
+                              title: row.title,
+                              session_kind: row.session_kind,
+                              inspector_tab: 'conversation',
+                            })
+                          }
+                        >
+                          <td className="tnum awbRankCell">{idx + 1}</td>
+                          <td className="awbTitleCell">
+                            <div className="awbSessionTitleLine" title={row.title}>
+                              {row.title}
+                            </div>
+                            <div className="awbInlineBarTrack">
+                              <span
+                                style={{ width: `${barPct}%`, background: meta.color }}
+                              />
+                            </div>
+                          </td>
+                          <td>
+                            <span
+                              className="awbAgentChip"
+                              style={{ background: meta.soft, color: meta.ink }}
+                            >
+                              <i style={{ background: meta.color }} />
+                              {meta.label}
+                            </span>
+                          </td>
+                          <td className="awbMutedCell">
+                            {deviceNameMap.get(row.device_id) || '本机'}
+                          </td>
+                          <td className="num tnum">
+                            <strong>{fmtCompact(row.total_tokens)}</strong>
+                          </td>
+                          <td className="num tnum">
+                            {hitRate === null ? '—' : fmtPercent(hitRate)}
+                          </td>
+                          <td className="num tnum">{requestCountLabel(row)}</td>
+                          <td className="num tnum awbMutedCell">
+                            {formatTimeShort(row.last_request)}
+                          </td>
+                          <td className="num">
+                            <span className="awbRowAction">回溯 →</span>
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {diagSubTab === 'high_context' &&
+              (highCtxRows.length === 0 ? (
+                <div className="awbEmptyState">当前时段未触发单次超长上下文（≥100K）阈值</div>
+              ) : (
+                <div className="awbTableWrap">
+                  <table className="awbTable awbTableCompact">
+                    <thead>
+                      <tr>
+                        <th>平台 / 会话</th>
+                        <th>模型</th>
+                        <th className="num">单次输入</th>
+                        <th className="num">新输入 / 缓存读</th>
+                        <th className="num">缓存命中</th>
+                        <th className="num">发生时间</th>
+                        <th className="num">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {highCtxRows.map((row, idx) => {
+                        const meta = getAgentMeta(row.agent)
+                        return (
+                          <tr
+                            key={`${row.device_id}:${row.agent}:${row.native_id}:${row.occurred_at}:${idx}`}
+                            className="awbClickableRow"
+                            onClick={() =>
+                              onJumpToSession({
+                                agent: row.agent,
+                                native_id: row.native_id,
+                                device_id: row.device_id,
+                                day: dayOf(row.occurred_at),
+                                title: row.title,
+                                inspector_tab: 'conversation',
+                              })
+                            }
+                          >
+                            <td className="awbAnomalySessionCell">
+                              <span
+                                className="awbAgentDot"
+                                style={{ background: meta.color }}
+                                title={meta.label}
+                              />
+                              <span className="awbAnomalyTitle" title={row.title}>
+                                {row.title || row.native_id}
+                              </span>
+                            </td>
+                            <td className="mono">{row.model}</td>
+                            <td className="num tnum">
+                              <strong className="awbWarnNum">
+                                {fmtCompact(row.input_tokens)}
+                              </strong>
+                            </td>
+                            <td className="num tnum awbMutedCell">
+                              {fmtCompact(row.fresh_input_tokens)} /{' '}
+                              {fmtCompact(row.cached_input_tokens)}
+                            </td>
+                            <td className="num tnum">
+                              {row.cache_hit_rate === null
+                                ? '未知'
+                                : fmtPercent(row.cache_hit_rate)}
+                            </td>
+                            <td className="num tnum awbMutedCell">
+                              {formatTimeShort(row.occurred_at)}
+                            </td>
+                            <td className="num">
+                              <span className="awbRowAction">回溯 →</span>
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              ))}
+
+            {diagSubTab === 'low_cache' &&
+              (lowCacheRows.length === 0 ? (
+                <div className="awbEmptyState">当前时段未发现低缓存命中会话</div>
+              ) : (
+                <div className="awbTableWrap">
+                  <table className="awbTable awbTableCompact">
+                    <thead>
+                      <tr>
+                        <th>平台 / 会话</th>
+                        <th>类型</th>
+                        <th className="num">累计输入</th>
+                        <th className="num">缓存命中率</th>
+                        <th className="num">调用数</th>
+                        <th className="num">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {lowCacheRows.map((row, idx) => {
+                        const meta = getAgentMeta(row.agent)
+                        return (
+                          <tr
+                            key={`${row.device_id}:${row.agent}:${row.native_id}:${idx}`}
+                            className="awbClickableRow"
+                            onClick={() =>
+                              onJumpToSession({
+                                agent: row.agent,
+                                native_id: row.native_id,
+                                device_id: row.device_id,
+                                day: end,
+                                title: row.title,
+                                session_kind: row.session_kind,
+                                inspector_tab: 'conversation',
+                              })
+                            }
+                          >
+                            <td className="awbAnomalySessionCell">
+                              <span
+                                className="awbAgentDot"
+                                style={{ background: meta.color }}
+                                title={meta.label}
+                              />
+                              <span className="awbAnomalyTitle" title={row.title}>
+                                {row.title || row.native_id}
+                              </span>
+                            </td>
+                            <td>
+                              <span className="awbMetaChip">
+                                {row.session_kind === 'internal' ? '后台' : '人工'}
+                              </span>
+                            </td>
+                            <td className="num tnum">
+                              <strong>{fmtCompact(row.input_tokens)}</strong>
+                            </td>
+                            <td className="num tnum">
+                              <span className="awbTag is-err">
+                                {row.cache_hit_rate === null
+                                  ? '未知'
+                                  : fmtPercent(row.cache_hit_rate)}
+                              </span>
+                            </td>
+                            <td className="num tnum">{fmt(row.requests)}</td>
+                            <td className="num">
+                              <span className="awbRowAction">回溯 →</span>
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              ))}
           </div>
         )}
       </section>
-
-      {/* Collapsible Data Quality & Provenance Drawer */}
-      <details className="awbProvenanceDrawer">
-        <summary>
-          <div className="awbProvSummaryLeft">
-            <strong>数据口径与质量披露</strong>
-            {projectionMeta && (
-              <span className="tnum">
-                投影 v{projectionMeta.generation}.{projectionMeta.revision} · 更新于{' '}
-                {formatDateTime(projectionMeta.last_success_at)}
-              </span>
-            )}
-          </div>
-          <div className="awbProvSummaryRight">
-            {qualityIssuesCount > 0 ? (
-              <span className="awbTag is-warn">{qualityIssuesCount} 项边界说明</span>
-            ) : (
-              <span className="awbTag is-ok">数据完整</span>
-            )}
-          </div>
-        </summary>
-        <div className="awbProvBody">
-          {data?.note && <p>{data.note}</p>}
-          <p>
-            原生记录未提供的缓存字段无法补算，显示总量可能偏低；等价算力费用仅为公开 API 费率参考估算，未登记单价的模型不计入且不归零。
-            {loading ? '正在刷新已发布投影…' : ''}
-          </p>
-          <div className="awbProvGrid tnum">
-            <div>
-              <small>跨时间格未分配 Token</small>
-              <strong>{fmt(data?.unattributed_tokens || 0)}</strong>
-              <span>已计入总处理 Token，但不强行摊分至单一时间格</span>
-            </div>
-            <div>
-              <small>未分配用量条目</small>
-              <strong>{fmt(data?.unallocated_usage?.length || 0)}</strong>
-              <span>缺少归属边界或被上游标记为 unallocated</span>
-            </div>
-            <div>
-              <small>未知调用次数条目</small>
-              <strong>{fmt(summary?.request_count_unknown_rows || 0)}</strong>
-              <span>计数器区间或无 call count 的汇总行，不按 0 估算</span>
-            </div>
-            <div>
-              <small>投影新鲜度</small>
-              <strong>
-                {projectionMeta?.freshness === 'current' ? '已追平' : projectionMeta?.freshness || '—'}
-              </strong>
-              <span>
-                seq {fmt(projectionMeta?.projected_seq)} / {fmt(projectionMeta?.source_latest_seq)}
-              </span>
-            </div>
-          </div>
-
-          {!!data?.unallocated_usage?.length && (
-            <div className="awbTableWrap" style={{ marginTop: '12px' }}>
-              <table className="awbTable awbTableCompact">
-                <thead>
-                  <tr>
-                    <th>平台</th>
-                    <th>会话</th>
-                    <th className="num">用量</th>
-                    <th>未分配原因</th>
-                    <th className="num">截止时间</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.unallocated_usage.slice(0, 20).map((item, idx) => (
-                    <tr key={`${item.native_id}:${idx}`}>
-                      <td>{getAgentMeta(item.agent).label}</td>
-                      <td className="mono">{item.native_id.slice(0, 16)}</td>
-                      <td className="num tnum">{fmt(item.amount)}</td>
-                      <td>{item.reason || '未提供原因'}</td>
-                      <td className="num tnum">{formatDateTime(item.until)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      </details>
     </div>
   )
 }

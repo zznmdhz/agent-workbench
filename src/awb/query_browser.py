@@ -38,7 +38,8 @@ def _schema(c):
 def browser(db, day, through, tz, *, agent=None, query='', device_id=None,
             search_in='all', sort='recent', min_text=0, min_duration=0,
             has_files=False, limit=300, source_id=None, profile=None, offset=0,
-            session_scope='conversation', exclude_antigravity_subagents=False):
+            session_scope='conversation', exclude_antigravity_subagents=False,
+            exclude_nexus=False, session_source=None):
     from .archive_views import AGENTS, _browser_uncached
     from .session_identity import scope_sql
     scope_condition = scope_sql(session_scope)
@@ -56,14 +57,18 @@ def browser(db, day, through, tz, *, agent=None, query='', device_id=None,
         return catalog(db).query(day, through, tz, device_id, agent=agent,
                                  query=query, limit=limit, offset=offset,
                                  session_scope=session_scope,
-                                 exclude_antigravity_subagents=exclude_antigravity_subagents)
+                                 exclude_antigravity_subagents=exclude_antigravity_subagents,
+                                 exclude_nexus=exclude_nexus,
+                                 session_source=session_source)
     if needle and search_in != 'title':
         return _browser_uncached(db, day, through, tz, agent=agent, query=query,
             device_id=device_id, search_in=search_in, sort=sort, min_text=min_text,
             min_duration=min_duration, has_files=has_files, limit=limit,
             source_id=source_id, profile=profile, _offset=offset,
             session_scope=session_scope,
-            exclude_antigravity_subagents=exclude_antigravity_subagents)
+            exclude_antigravity_subagents=exclude_antigravity_subagents,
+            exclude_nexus=exclude_nexus,
+            session_source=session_source)
     range_key = json.dumps(('identity-v1',day,through,tz,agent,device_id), ensure_ascii=False)
     with model(db) as projection:
         c = projection.conn
@@ -97,6 +102,11 @@ def browser(db, day, through, tz, *, agent=None, query='', device_id=None,
                 "coalesce(json_extract(payload_json,'$.session_kind'),'unknown')='internal' OR "
                 "coalesce(json_extract(payload_json,'$.session_source'),'')='subagent'))"
             )
+        if exclude_nexus:
+            where.append("agent<>'nexus'")
+        if session_source:
+            where.append("coalesce(json_extract(payload_json,'$.session_source'),'')=?")
+            params.append(session_source)
         if source_id:
             where.append('source_id=?')
             params.append(source_id)
